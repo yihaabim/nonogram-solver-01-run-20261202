@@ -11,7 +11,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Cell: 0 unknown, 1 filled, 2 empty.
-const st = { work: 0, limit: 60000, over: false, bpWork: 0, bpLimit: 1e12, bpOver: false, searchNodes: 0 };
+const st = { work: 0, limit: 60000, over: false, bpWork: 0, bpLimit: 1e12, bpOver: false, searchNodes: 0, bestUnk: Infinity, nodesAtBest: 0 };
 
 // Exact line solver. known: Int8Array(n), clue: number[].
 // Returns { bad: true } on contradiction, else { bad: false, forced } where
@@ -825,6 +825,20 @@ function searchRec(g, W, H, rows, cols, msg, first, depth, seedR, seedC, parentB
   let unk = 0;
   for (let i = 0; i < W * H; i++) if (g[i] === 0) unk++;
   if (unk === 0) return g;
+  // Thrashing abort: if the deepest penetration (bestUnk) has not improved
+  // in 150 nodes, this search is churning through wrong BP-guided guesses
+  // (test4-i007: 500 nodes, bestUnk stuck at 1836) and will not recover;
+  // abort to stop burning wall on a search that will not finish. A
+  // productive search descends steadily and improves bestUnk often, so it
+  // never triggers.
+  if (unk < st.bestUnk) { st.bestUnk = unk; st.nodesAtBest = st.searchNodes; }
+  else if (st.searchNodes - st.nodesAtBest > 150) return null;
+  // Slow-progress abort: still >25% unknown at node 200. A productive
+  // search on these puzzles finishes well before node 200 (i008: 148);
+  // a search still this shallow at 200 is thrashing on wrong BP beliefs
+  // (test4-i007: bestUnk 1836 at node 200) and will not recover in its
+  // remaining budget.
+  if (st.searchNodes >= 200 && st.bestUnk > (W * H) / 4) return null;
   // BP beliefs (warm-start), refreshed only at even depths: after a group
   // of <=8 cells is set, the remaining cells' beliefs barely move, so the
   // parent's belief stays a good guide for one more node. This halves the
@@ -922,6 +936,7 @@ function searchRec(g, W, H, rows, cols, msg, first, depth, seedR, seedC, parentB
 }
 
 function searchBig(g, W, H, rows, cols, msg) {
+  st.bestUnk = Infinity; st.nodesAtBest = 0;
   return searchRec(g, W, H, rows, cols, msg, true, 0, null, null, null);
 }
 
@@ -1163,6 +1178,11 @@ function solvePuzzle(W, H, rows, cols) {
   const sb = searchBig(g, W, H, rows, cols, msg);
   if (dbg) console.error('searchBig ->', sb ? 'SOLVED' : 'null', 'work', st.work, 'bpWork', st.bpWork, 'searchNodes', st.searchNodes, 'known', knownCount(), 'over', st.over, 'bpOver', st.bpOver);
   if (sb) return sb;
+  // No SA fallback: it was built (Step 4), measured on test4-i007/i009,
+  // and solved neither (best C ~330-620 vs the <=12 the closure needs),
+  // so it only burned wall. Big puzzles that fail the BP search return
+  // the partial grid; the static DFS below is kept only for small/medium.
+  if (big) return g;
   const p2 = propagate(g, W, H, rows, cols, null, null);
   if (p2 !== 1) return g;
   const order = computeOrder(g, W, H, rows, cols);
