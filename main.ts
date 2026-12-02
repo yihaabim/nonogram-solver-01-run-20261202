@@ -83,8 +83,9 @@ function lineSolve(known, clue) {
 }
 
 // Count a line's valid placements, capped at cap (cap+1 means "many").
-// Same DP as lineSolve but counting instead of boolean.
+// Same DP as lineSolve but counting instead of boolean. Counts as work.
 function countPlacements(known, clue, cap) {
+  if (++st.work > st.limit) st.over = true;
   const n = known.length, k = clue.length;
   const cnt = Array.from({ length: n + 1 }, () => new Float64Array(k + 1));
   cnt[0][0] = 1;
@@ -109,8 +110,9 @@ function countPlacements(known, clue, cap) {
 }
 
 // Enumerate a line's valid placements (each an Int8Array of 0/1), at most cap.
-// Returns null if there are more than cap placements.
+// Returns null if there are more than cap placements. Counts as work.
 function enumPlacements(known, clue, cap) {
+  if (++st.work > st.limit) st.over = true;
   const n = known.length, k = clue.length;
   const out = [];
   const cur = new Int8Array(n);
@@ -192,7 +194,6 @@ function propagate(g, W, H, rows, cols, initR, initC) {
 // both values with propagation; a contradiction forces the opposite value.
 // Returns 1 changed-and-stable, 0 contradiction, -1 budget.
 function probe(g, W, H, rows, cols) {
-  let anyChange = false;
   for (let round = 0; round < 60; round++) {
     // order unknown cells by (row unknowns + col unknowns), ascending
     const ru = new Int16Array(H), cu = new Int16Array(W);
@@ -209,7 +210,7 @@ function probe(g, W, H, rows, cols) {
       const p1 = propagate(g1, W, H, rows, cols, [r], [c]);
       if (p1 === -1) return -1;
       if (p1 === 0) {
-        g[i] = 2; changed = true; anyChange = true;
+        g[i] = 2; changed = true;
         const pr = propagate(g, W, H, rows, cols, [r], [c]);
         if (pr !== 1) return pr;
         break;
@@ -218,7 +219,7 @@ function probe(g, W, H, rows, cols) {
       const p2 = propagate(g2, W, H, rows, cols, [r], [c]);
       if (p2 === -1) return -1;
       if (p2 === 0) {
-        g[i] = 1; changed = true; anyChange = true;
+        g[i] = 1; changed = true;
         const pr = propagate(g, W, H, rows, cols, [r], [c]);
         if (pr !== 1) return pr;
         break;
@@ -226,7 +227,7 @@ function probe(g, W, H, rows, cols) {
     }
     if (!changed) break;
   }
-  return anyChange ? 1 : 1;
+  return 1;
 }
 
 // Row/column DFS: branch on the line (row or col) with fewest valid
@@ -237,27 +238,36 @@ function dfs(g, W, H, rows, cols) {
   for (let i = 0; i < W * H; i++) if (g[i] === 0) { solved = false; break; }
   if (solved) return g;
   if (++st.work > st.limit) { st.over = true; return null; }
-  // pick the line with fewest placements (>1)
-  let best = null;
+  // pick the line with fewest placements (>1). First rank lines cheaply by
+  // unknown-cell count, then count placements only for the top few.
+  const cands = [];
   for (let r = 0; r < H; r++) {
-    const known = new Int8Array(W);
     let unk = 0;
-    for (let c = 0; c < W; c++) { known[c] = g[r * W + c]; if (!known[c]) unk++; }
-    if (!unk) continue;
-    const n = countPlacements(known, rows[r], 65);
-    if (n === 0) return null;
-    if (n === 1) continue;
-    if (!best || n < best.n) best = { row: true, idx: r, n, known };
+    for (let c = 0; c < W; c++) if (g[r * W + c] === 0) unk++;
+    if (unk) cands.push({ row: true, idx: r, unk });
   }
   for (let c = 0; c < W; c++) {
-    const known = new Int8Array(H);
     let unk = 0;
-    for (let r = 0; r < H; r++) { known[r] = g[r * W + c]; if (!known[r]) unk++; }
-    if (!unk) continue;
-    const n = countPlacements(known, cols[c], 65);
+    for (let r = 0; r < H; r++) if (g[r * W + c] === 0) unk++;
+    if (unk) cands.push({ row: false, idx: c, unk });
+  }
+  cands.sort((a, b) => a.unk - b.unk);
+  let best = null;
+  for (const cd of cands.slice(0, 5)) {
+    let known, n;
+    if (cd.row) {
+      known = new Int8Array(W);
+      for (let c = 0; c < W; c++) known[c] = g[cd.idx * W + c];
+      n = countPlacements(known, rows[cd.idx], 65);
+    } else {
+      known = new Int8Array(H);
+      for (let r = 0; r < H; r++) known[r] = g[r * W + cd.idx];
+      n = countPlacements(known, cols[cd.idx], 65);
+    }
+    if (st.over) return null;
     if (n === 0) return null;
     if (n === 1) continue;
-    if (!best || n < best.n) best = { row: false, idx: c, n, known };
+    if (!best || n < best.n) best = { row: cd.row, idx: cd.idx, n, known };
   }
   if (!best) return null;
   const placements = enumPlacements(best.known, best.row ? rows[best.idx] : cols[best.idx], 65);
