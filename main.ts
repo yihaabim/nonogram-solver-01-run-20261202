@@ -345,110 +345,11 @@ function probe(g, W, H, rows, cols) {
 // (probability cell i is filled, from the perpendicular lines). With
 // w[i]=0.5 everywhere this equals the unweighted marginals. Verified
 // against brute force and against the unweighted version.
-function weightedLineMarginals(known, clue, w) {
-  st.work += 2;
-  if (st.work > st.limit) { st.over = true; return null; }
-  const n = known.length, k = clue.length;
-  const wpref = new Float64Array(n + 1);
-  wpref[0] = 1;
-  for (let i = 0; i < n; i++) wpref[i + 1] = wpref[i] * w[i];
-  const blockW = (s, c) => wpref[s + c] / wpref[s];
-  const F = Array.from({ length: n + 1 }, () => new Float64Array(k + 1));
-  F[0][0] = 1;
-  for (let p = 1; p <= n; p++) F[p][0] = (known[p - 1] !== 1) ? F[p - 1][0] * (1 - w[p - 1]) : 0;
-  for (let j = 1; j <= k; j++) {
-    const c = clue[j - 1];
-    for (let p = 0; p <= n; p++) {
-      let v = 0;
-      if (p > 0 && known[p - 1] !== 1) v += F[p - 1][j] * (1 - w[p - 1]);
-      if (p >= c) {
-        let ok = true;
-        for (let i = p - c; i < p; i++) if (known[i] === 2) { ok = false; break; }
-        if (ok) {
-          const bw = blockW(p - c, c);
-          if (p - c === 0) { if (j === 1) v += bw; }
-          else if (known[p - c - 1] !== 1) v += F[p - c - 1][j - 1] * bw * (1 - w[p - c - 1]);
-        }
-      }
-      F[p][j] = v;
-    }
-  }
-  const B = Array.from({ length: n + 1 }, () => new Float64Array(k + 1));
-  B[n][k] = 1;
-  for (let p = n - 1; p >= 0; p--) B[p][k] = (known[p] !== 1) ? B[p + 1][k] * (1 - w[p]) : 0;
-  for (let j = k - 1; j >= 0; j--) {
-    const c = clue[j];
-    for (let p = n; p >= 0; p--) {
-      let v = 0;
-      if (p < n && known[p] !== 1) v += B[p + 1][j] * (1 - w[p]);
-      if (p + c <= n) {
-        let ok = true;
-        for (let i = p; i < p + c; i++) if (known[i] === 2) { ok = false; break; }
-        if (ok) {
-          const bw = blockW(p, c);
-          if (p + c === n) { if (j === k - 1) v += bw; }
-          else if (known[p + c] !== 1) v += B[p + c + 1][j + 1] * bw * (1 - w[p + c]);
-        }
-      }
-      B[p][j] = v;
-    }
-  }
-  const total = F[n][k];
-  if (total === 0) return null;
-  const marg = new Float64Array(n);
-  for (let j = 0; j < k; j++) {
-    const c = clue[j];
-    for (let s = 0; s + c <= n; s++) {
-      let ok = true;
-      for (let i = s; i < s + c; i++) if (known[i] === 2) { ok = false; break; }
-      if (!ok) continue;
-      const bw = blockW(s, c);
-      let pre, suf;
-      if (s === 0) pre = (j === 0) ? 1 : 0;
-      else pre = (known[s - 1] !== 1) ? F[s - 1][j] * (1 - w[s - 1]) : 0;
-      if (pre === 0) continue;
-      if (s + c === n) suf = (j === k - 1) ? 1 : 0;
-      else suf = (known[s + c] !== 1) ? B[s + c + 1][j + 1] * (1 - w[s + c]) : 0;
-      if (suf === 0) continue;
-      const ways = pre * bw * suf;
-      for (let i = s; i < s + c; i++) marg[i] += ways;
-    }
-  }
-  for (let i = 0; i < n; i++) marg[i] /= total;
-  return { marg, total };
-}
 
 // Iterative belief refinement (mean-field / belief propagation): row and
 // column marginals inform each other over several rounds, so the combined
 // belief of a cell accounts for both directions. Returns a Float64Array
 // of P(filled) per cell (1/0 for known cells), or null if a line is bad.
-function refineBeliefs(g, W, H, rows, cols, iters) {
-  const rowB = new Float64Array(W * H).fill(0.5);
-  const colB = new Float64Array(W * H).fill(0.5);
-  const w = new Float64Array(Math.max(W, H));
-  for (let it = 0; it < iters; it++) {
-    if (st.over) return null;
-    for (let r = 0; r < H; r++) {
-      const known = new Int8Array(W);
-      for (let c = 0; c < W; c++) { known[c] = g[r * W + c]; w[c] = colB[r * W + c]; }
-      const m = weightedLineMarginals(known, rows[r], w);
-      if (!m) return null;
-      if (st.over) return null;
-      for (let c = 0; c < W; c++) if (g[r * W + c] === 0) rowB[r * W + c] = m.marg[c];
-    }
-    for (let c = 0; c < W; c++) {
-      const known = new Int8Array(H);
-      for (let r = 0; r < H; r++) { known[r] = g[r * W + c]; w[r] = rowB[r * W + c]; }
-      const m = weightedLineMarginals(known, cols[c], w);
-      if (!m) return null;
-      if (st.over) return null;
-      for (let r = 0; r < H; r++) if (g[r * W + c] === 0) colB[r * W + c] = m.marg[r];
-    }
-  }
-  const belief = new Float64Array(W * H);
-  for (let i = 0; i < W * H; i++) belief[i] = g[i] === 1 ? 1 : g[i] === 2 ? 0 : (rowB[i] + colB[i]) / 2;
-  return belief;
-}
 
 // Exact per-cell marginals of a line via counting forward-backward DP.
 // Returns { marg: Float64Array (P(filled) per cell), total } or null if the
@@ -741,7 +642,6 @@ function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
       }
       if (unk === 0) continue;
       if (!bpFactorMessage(scr.known.subarray(0, W), rows[r], scr.inL0.subarray(0, W), scr.inL1.subarray(0, W), scr.outL0.subarray(0, W), scr.outL1.subarray(0, W), scr)) {
-        if (process.env.NONO_DEBUG_BP) console.error('DBG bpRun row fail r=' + r + ' sweep=' + sweep + ' bpOver=' + st.bpOver + ' bpWork=' + st.bpWork + ' known=' + Array.from(scr.known).join('') + ' clue=' + rows[r].join(','));
         if (st.bpOver) return { belief, converged: false, sweeps, over: true };
         return null;
       }
@@ -767,7 +667,6 @@ function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
       }
       if (unk === 0) continue;
       if (!bpFactorMessage(scr.known.subarray(0, H), cols[c], scr.inL0.subarray(0, H), scr.inL1.subarray(0, H), scr.outL0.subarray(0, H), scr.outL1.subarray(0, H), scr)) {
-        if (process.env.NONO_DEBUG_BP) console.error('DBG bpRun col fail c=' + c + ' sweep=' + sweep + ' bpOver=' + st.bpOver + ' bpWork=' + st.bpWork + ' known=' + Array.from(scr.known).join('') + ' clue=' + cols[c].join(','));
         if (st.bpOver) return { belief, converged: false, sweeps, over: true };
         return null;
       }
@@ -948,7 +847,6 @@ function searchBig(g, W, H, rows, cols, msg) {
 // back to exact per-line marginals and NEVER prunes a subtree — only
 // propagate contradictions prune.
 // Returns the solved grid or null (contradiction / budget).
-const DYNAMIC_DFS_NODES = 300;
 const DFS_LINE_CAP = 50;
 const DFS_CELL_PROBES = 12;
 
@@ -1083,73 +981,16 @@ function marginalBelief(g, W, H, rows, cols) {
 // contradicts, REVERT it and stop decimating (earlier progress is kept).
 // This makes decimation safe: a wrong batch never kills the puzzle.
 // Returns 1 ok, 0 contradiction, -1 budget.
-function decimate(g, W, H, rows, cols) {
-  for (let round = 0; round < 40; round++) {
-    if (st.over) return -1;
-    const order = computeOrder(g, W, H, rows, cols);
-    if (st.over) return -1;
-    if (!order) return 0;
-    const batch = [];
-    for (const o of order) {
-      if (o.conf < 0.45) break;
-      if (g[o.cell] === 0) batch.push(o);
-      if (batch.length >= 30) break;
-    }
-    if (batch.length === 0) return 1;
-    const saved = g.slice();
-    for (const o of batch) g[o.cell] = o.val;
-    const pr = propagate(g, W, H, rows, cols, null, null);
-    if (pr !== 1) {
-      g.set(saved);
-      return 1;
-    }
-  }
-  return 1;
-}
 // unknown cells sorted by confidence (|marginal-0.5|) descending, each with
 // its likelier value. Computed ONCE per puzzle (marginals are expensive),
 // so the DFS below stays cheap per node. Returns null if a line is bad.
 // Branching order from iteratively refined beliefs: unknown cells sorted
 // by confidence (|belief-0.5|) descending, each with its likelier value.
 // Returns null if a line is bad or the budget is exhausted.
-function computeOrder(g, W, H, rows, cols) {
-  const belief = refineBeliefs(g, W, H, rows, cols, 6);
-  if (st.over) return null;
-  if (!belief) return null;
-  const cells = [];
-  for (let i = 0; i < W * H; i++) {
-    if (g[i] !== 0) continue;
-    const b = belief[i];
-    cells.push({ cell: i, val: b > 0.5 ? 1 : 2, conf: Math.abs(b - 0.5) });
-  }
-  cells.sort((a, b) => b.conf - a.conf);
-  return cells;
-}
 
 // Cell DFS on a static marginal order: branch on the first still-unknown
 // cell in the order, likelier value first. Cheap per node (propagate only).
 // Returns the solved grid or null.
-function staticDFS(g, W, H, rows, cols, order) {
-  if (st.over) return null;
-  let bi = -1, bv = 1;
-  for (const o of order) if (g[o.cell] === 0) { bi = o.cell; bv = o.val; break; }
-  if (bi === -1) {
-    for (let i = 0; i < W * H; i++) if (g[i] === 0) { bi = i; bv = 1; break; }
-    if (bi === -1) return g;
-  }
-  if (++st.work > st.limit) { st.over = true; return null; }
-  const r = (bi / W) | 0, c = bi % W;
-  for (const v of [bv, 3 - bv]) {
-    const g2 = g.slice();
-    g2[bi] = v;
-    const pr = propagate(g2, W, H, rows, cols, [r], [c]);
-    if (pr !== 1) { if (st.over) return null; continue; }
-    const s = staticDFS(g2, W, H, rows, cols, order);
-    if (s) return s;
-    if (st.over) return null;
-  }
-  return null;
-}
 function solvePuzzle(W, H, rows, cols) {
   st.work = 0; st.over = false;
   st.limit = 65000;
@@ -1178,125 +1019,14 @@ function solvePuzzle(W, H, rows, cols) {
   const sb = searchBig(g, W, H, rows, cols, msg);
   if (dbg) console.error('searchBig ->', sb ? 'SOLVED' : 'null', 'work', st.work, 'bpWork', st.bpWork, 'searchNodes', st.searchNodes, 'known', knownCount(), 'over', st.over, 'bpOver', st.bpOver);
   if (sb) return sb;
-  // No SA fallback: it was built (Step 4), measured on test4-i007/i009,
-  // and solved neither (best C ~330-620 vs the <=12 the closure needs),
-  // so it only burned wall. Big puzzles that fail the BP search return
-  // the partial grid; the static DFS below is kept only for small/medium.
-  if (big) return g;
-  const p2 = propagate(g, W, H, rows, cols, null, null);
-  if (p2 !== 1) return g;
-  const order = computeOrder(g, W, H, rows, cols);
-  if (dbg) console.error('order ->', order ? order.length : 'null', 'work', st.work, 'over', st.over);
-  if (!order) return g;
-  const s = staticDFS(g, W, H, rows, cols, order);
-  if (dbg) console.error('dfs ->', s ? 'SOLVED' : 'null', 'work', st.work, 'known', knownCount(), 'over', st.over);
-  return s || g;
+  // No fallback after the BP search fails: SA was built (Step 4),
+  // measured on test4-i007/i009, and solved neither (best C ~330-620 vs
+  // the <=12 the closure needs); the static DFS likewise never solved a
+  // puzzle the BP search failed and only burned the remaining budget.
+  // Both were deleted (Step 5 golf). Return the partial grid.
+  return g;
 }
 
-// ---------- Self-test (dev only; NONO_UNITTEST=1; deleted in Step 5 golf) ----------
-// (a) isolated line, uniform incoming: BP message must equal the exact
-//     lineMarginals. (b) on i001-i006 after propagate: beliefs of known
-//     cells are exactly 1/0, no NaN, all beliefs in [0,1], and a second
-//     bpRun from the same init is byte-identical (determinism).
-function nonoUnitTest() {
-  let failures = 0;
-  const ok = (name, cond) => {
-    if (!cond) { failures++; console.error('UNITTEST FAIL:', name); }
-    else console.error('UNITTEST ok:', name);
-  };
-  const parsePuzzle = (txt) => {
-    const lines = txt.split('\n');
-    const [W, H] = lines[0].split(' ').map(Number);
-    const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
-    return { W, H, rows: lines.slice(1, 1 + H).map(clue), cols: lines.slice(1 + H, 1 + H + W).map(clue) };
-  };
-  // (a) isolated lines
-  const cases = [
-    { known: [0, 0, 0, 0, 0], clue: [3] },
-    { known: [0, 0, 0, 0, 0, 0], clue: [2, 1] },
-    { known: [0, 0, 0, 0], clue: [] },
-    { known: [0, 0, 0, 0, 0], clue: [1, 1, 1] },
-    { known: [0, 1, 0, 0, 2], clue: [2, 1] },
-    { known: [0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], clue: [3, 2, 4, 1] },
-    { known: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], clue: [5] },
-    { known: [1, 0, 0, 0, 0, 0, 0, 0], clue: [4, 2] },
-  ];
-  for (let ci = 0; ci < cases.length; ci++) {
-    const { known, clue } = cases[ci];
-    const n = known.length;
-    const kArr = new Int8Array(known);
-    const exact = lineMarginals(kArr, clue);
-    if (!exact) { ok('line-a' + ci + ' exact exists', false); continue; }
-    const scr = bpScratch(n, clue.length);
-    const inL0 = new Float64Array(n), inL1 = new Float64Array(n);
-    const outL0 = new Float64Array(n), outL1 = new Float64Array(n);
-    for (let i = 0; i < n; i++) {
-      if (known[i] === 1) { inL0[i] = -Infinity; inL1[i] = 0; }
-      else if (known[i] === 2) { inL0[i] = 0; inL1[i] = -Infinity; }
-      else { inL0[i] = LOG_HALF; inL1[i] = LOG_HALF; }
-    }
-    const good = bpFactorMessage(kArr, clue, inL0, inL1, outL0, outL1, scr);
-    if (!good) { ok('line-a' + ci + ' bp ok', false); continue; }
-    let maxD = 0, normBad = false;
-    for (let i = 0; i < n; i++) {
-      // Correct invariant: the BELIEF (factor message x the cell's own
-      // incoming message) equals the exact marginal. The factor message
-      // alone excludes the cell's own message by design (per-edge rule),
-      // so it must NOT be compared to the marginal directly when the
-      // cell is known.
-      const l0 = outL0[i] + inL0[i], l1 = outL1[i] + inL1[i];
-      const z = lse2(l0, l1);
-      const p1 = z === -Infinity ? 0.5 : Math.exp(l1 - z);
-      const d = Math.abs(p1 - exact.marg[i]);
-      if (d > maxD) maxD = d;
-      if (Math.abs(Math.exp(outL0[i]) + Math.exp(outL1[i]) - 1) > 1e-9) normBad = true;
-      if (Number.isNaN(p1)) normBad = true;
-    }
-    console.error('line-a' + ci + ' max|bp-exact|=' + maxD.toExponential(2));
-    ok('line-a' + ci + ' bp==exact (1e-9)', maxD < 1e-9 && !normBad);
-  }
-  // (b) i001-i006 after propagate
-  for (let pi = 1; pi <= 6; pi++) {
-    const id = 'i' + String(pi).padStart(3, '0');
-    const txt = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
-    const { W, H, rows, cols } = parsePuzzle(txt);
-    const g = new Int8Array(W * H);
-    st.work = 0; st.over = false; st.bpWork = 0; st.bpOver = false;
-    const p0 = propagate(g, W, H, rows, cols, null, null);
-    ok(id + ' propagate ok', p0 === 1);
-    let unk = 0;
-    for (let i = 0; i < W * H; i++) if (g[i] === 0) unk++;
-    const msg1 = bpInitMsg(g, W, H);
-    const r1 = bpRun(g, W, H, rows, cols, msg1, 60, 0.5);
-    ok(id + ' bpRun non-null', r1 !== null && !r1.over);
-    if (r1) {
-      let bad = false, knownBad = false;
-      for (let i = 0; i < W * H; i++) {
-        const b = r1.belief[i];
-        if (Number.isNaN(b) || b < 0 || b > 1) bad = true;
-        if (g[i] === 1 && b !== 1) knownBad = true;
-        if (g[i] === 2 && b !== 0) knownBad = true;
-      }
-      ok(id + ' beliefs sane (no NaN, in [0,1])', !bad);
-      ok(id + ' known cells exactly 1/0', !knownBad);
-      const msg2 = bpInitMsg(g, W, H);
-      const r2 = bpRun(g, W, H, rows, cols, msg2, 60, 0.5);
-      let det = !!r2;
-      if (r2) for (let i = 0; i < W * H; i++) if (r1.belief[i] !== r2.belief[i]) { det = false; break; }
-      ok(id + ' bpRun deterministic 2x', det);
-      let maxConf = 0;
-      for (let i = 0; i < W * H; i++) if (g[i] === 0) maxConf = Math.max(maxConf, Math.abs(r1.belief[i] - 0.5));
-      console.error(id + ' unknown=' + unk + ' sweeps=' + r1.sweeps + ' converged=' + r1.converged + ' maxConf=' + maxConf.toFixed(3));
-    }
-  }
-  console.error(failures === 0 ? 'UNITTEST ALL PASS' : 'UNITTEST FAILURES=' + failures);
-  return failures;
-}
-
-if (process.env.NONO_UNITTEST) {
-  st.limit = 1e9; st.bpLimit = 1e12;
-  process.exit(nonoUnitTest() === 0 ? 0 : 1);
-}
 
 for (const id of readdirSync(I).sort()) {
   const lines = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').split('\n');
@@ -1314,3 +1044,4 @@ for (const id of readdirSync(I).sort()) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), out.join('\n') + '\n');
 }
+
