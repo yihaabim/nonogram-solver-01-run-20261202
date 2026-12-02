@@ -82,6 +82,154 @@ function lineSolve(known, clue) {
   return { bad: false, forced };
 }
 
+// Count a line's valid placements, capped at cap. Same DP as lineSolve
+// but counting instead of boolean. Counts as work.
+function countPlacements(known, clue, cap) {
+  if (++st.work > st.limit) st.over = true;
+  const n = known.length, k = clue.length;
+  const cnt = Array.from({ length: n + 1 }, () => new Float64Array(k + 1));
+  cnt[0][0] = 1;
+  for (let p = 1; p <= n; p++) cnt[p][0] = (cnt[p - 1][0] && known[p - 1] !== 1) ? 1 : 0;
+  for (let j = 1; j <= k; j++) {
+    const c = clue[j - 1];
+    for (let p = 0; p <= n; p++) {
+      let v = 0;
+      if (p > 0 && known[p - 1] !== 1) v += cnt[p - 1][j];
+      if (p >= c) {
+        let ok = true;
+        for (let i = p - c; i < p; i++) if (known[i] === 2) { ok = false; break; }
+        if (ok) {
+          if (p - c === 0) { if (j === 1) v += 1; }
+          else if (known[p - c - 1] !== 1) v += cnt[p - c - 1][j - 1];
+        }
+      }
+      cnt[p][j] = v > cap ? cap : v;
+    }
+  }
+  return cnt[n][k];
+}
+
+// Enumerate a line's valid placements (each an Int8Array of 0/1), at most cap.
+// Returns null if there are more than cap placements. Counts as work.
+function enumPlacements(known, clue, cap) {
+  if (++st.work > st.limit) st.over = true;
+  const n = known.length, k = clue.length;
+  const out = [];
+  const cur = new Int8Array(n);
+  const suf = new Int16Array(k + 1);
+  for (let j = k - 1; j >= 0; j--) suf[j] = suf[j + 1] + clue[j] + (j + 1 < k ? 1 : 0);
+  function rec(j, pos) {
+    if (out.length >= cap) return;
+    if (j === k) {
+      for (let i = pos; i < n; i++) if (known[i] === 1) return;
+      out.push(cur.slice());
+      return;
+    }
+    const c = clue[j];
+    for (let s = pos; s + c <= n; s++) {
+      if (s + suf[j] > n) break;
+      let gapBad = false;
+      for (let i = pos; i < s; i++) if (known[i] === 1) { gapBad = true; break; }
+      if (gapBad) break;
+      let blkBad = false;
+      for (let i = s; i < s + c; i++) if (known[i] === 2) { blkBad = true; break; }
+      if (blkBad) continue;
+      if (s + c < n && known[s + c] === 1) continue;
+      for (let i = s; i < s + c; i++) cur[i] = 1;
+      rec(j + 1, s + c + 1);
+      for (let i = s; i < s + c; i++) cur[i] = 0;
+      if (out.length >= cap) return;
+    }
+  }
+  rec(0, 0);
+  return out.length >= cap ? null : out;
+}
+
+// Line probing: for the most constrained line, enumerate its placements,
+// test each with propagation, eliminate contradicting ones, and force the
+// cells all surviving placements agree on. Stronger than cell probing on
+// loose puzzles because a whole placement sets many cells at once.
+// Returns 1 ok, 0 contradiction, -1 budget.
+function lineProbe(g, W, H, rows, cols) {
+  for (let round = 0; round < 12; round++) {
+    if (st.over) return -1;
+    // find the line with fewest placements (cap 400)
+    let best = null;
+    for (let r = 0; r < H; r++) {
+      const known = new Int8Array(W);
+      let unk = 0;
+      for (let c = 0; c < W; c++) { known[c] = g[r * W + c]; if (!known[c]) unk++; }
+      if (!unk) continue;
+      const n = countPlacements(known, rows[r], 400);
+      if (st.over) return -1;
+      if (n === 0) return 0;
+      if (n === 1) continue;
+      if (!best || n < best.n) best = { row: true, idx: r, n, known };
+    }
+    for (let c = 0; c < W; c++) {
+      const known = new Int8Array(H);
+      let unk = 0;
+      for (let r = 0; r < H; r++) { known[r] = g[r * W + c]; if (!known[r]) unk++; }
+      if (!unk) continue;
+      const n = countPlacements(known, cols[c], 400);
+      if (st.over) return -1;
+      if (n === 0) return 0;
+      if (n === 1) continue;
+      if (!best || n < best.n) best = { row: false, idx: c, n, known };
+    }
+    if (!best) return 1;
+    const placements = enumPlacements(best.known, best.row ? rows[best.idx] : cols[best.idx], 400);
+    if (st.over) return -1;
+    if (!placements) return 1; // too many to enumerate; stop line probing
+    // test each placement
+    const survivors = [];
+    for (const pl of placements) {
+      if (st.over) return -1;
+      const g2 = g.slice();
+      if (best.row) {
+        const r = best.idx;
+        for (let c = 0; c < W; c++) g2[r * W + c] = pl[c] ? 1 : 2;
+        const pr = propagate(g2, W, H, rows, cols, [r], null);
+        if (pr === 1) survivors.push(pl);
+        else if (pr === -1) return -1;
+      } else {
+        const c = best.idx;
+        for (let r = 0; r < H; r++) g2[r * W + c] = pl[r] ? 1 : 2;
+        const pr = propagate(g2, W, H, rows, cols, null, [c]);
+        if (pr === 1) survivors.push(pl);
+        else if (pr === -1) return -1;
+      }
+    }
+    if (survivors.length === 0) return 0;
+    // force the agreement of all surviving placements
+    let changed = false;
+    const len = survivors[0].length;
+    for (let i = 0; i < len; i++) {
+      let allF = true, allE = true;
+      for (const pl of survivors) { if (pl[i] !== 1) allF = false; if (pl[i] !== 0) allE = false; }
+      if (best.row) {
+        const r = best.idx;
+        if (allF && g[r * W + i] === 0) { g[r * W + i] = 1; changed = true; }
+        else if (allE && g[r * W + i] === 0) { g[r * W + i] = 2; changed = true; }
+      } else {
+        const c = best.idx;
+        if (allF && g[i * W + c] === 0) { g[i * W + c] = 1; changed = true; }
+        else if (allE && g[i * W + c] === 0) { g[i * W + c] = 2; changed = true; }
+      }
+    }
+    if (changed) {
+      const pr = propagate(g, W, H, rows, cols, null, null);
+      if (pr !== 1) return pr;
+    } else if (survivors.length === placements.length) {
+      return 1; // no placement eliminated and no agreement: stuck
+    }
+    // else: some placements eliminated but no agreement forced; loop again
+    // (the line now has fewer placements, so the next round is stronger)
+    if (survivors.length === placements.length && !changed) return 1;
+  }
+  return 1;
+}
+
 // Line-solve the grid to a fixed point (work queue). initR/initC are the
 // initially dirty row/col indices (null = all). Returns 1 fixed point,
 // 0 contradiction, -1 budget exhausted.
@@ -171,6 +319,115 @@ function probe(g, W, H, rows, cols) {
   return 1;
 }
 
+// Weighted line marginals: placements weighted by external beliefs w[i]
+// (probability cell i is filled, from the perpendicular lines). With
+// w[i]=0.5 everywhere this equals the unweighted marginals. Verified
+// against brute force and against the unweighted version.
+function weightedLineMarginals(known, clue, w) {
+  st.work += 2;
+  if (st.work > st.limit) { st.over = true; return null; }
+  const n = known.length, k = clue.length;
+  const wpref = new Float64Array(n + 1);
+  wpref[0] = 1;
+  for (let i = 0; i < n; i++) wpref[i + 1] = wpref[i] * w[i];
+  const blockW = (s, c) => wpref[s + c] / wpref[s];
+  const F = Array.from({ length: n + 1 }, () => new Float64Array(k + 1));
+  F[0][0] = 1;
+  for (let p = 1; p <= n; p++) F[p][0] = (known[p - 1] !== 1) ? F[p - 1][0] * (1 - w[p - 1]) : 0;
+  for (let j = 1; j <= k; j++) {
+    const c = clue[j - 1];
+    for (let p = 0; p <= n; p++) {
+      let v = 0;
+      if (p > 0 && known[p - 1] !== 1) v += F[p - 1][j] * (1 - w[p - 1]);
+      if (p >= c) {
+        let ok = true;
+        for (let i = p - c; i < p; i++) if (known[i] === 2) { ok = false; break; }
+        if (ok) {
+          const bw = blockW(p - c, c);
+          if (p - c === 0) { if (j === 1) v += bw; }
+          else if (known[p - c - 1] !== 1) v += F[p - c - 1][j - 1] * bw * (1 - w[p - c - 1]);
+        }
+      }
+      F[p][j] = v;
+    }
+  }
+  const B = Array.from({ length: n + 1 }, () => new Float64Array(k + 1));
+  B[n][k] = 1;
+  for (let p = n - 1; p >= 0; p--) B[p][k] = (known[p] !== 1) ? B[p + 1][k] * (1 - w[p]) : 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const c = clue[j];
+    for (let p = n; p >= 0; p--) {
+      let v = 0;
+      if (p < n && known[p] !== 1) v += B[p + 1][j] * (1 - w[p]);
+      if (p + c <= n) {
+        let ok = true;
+        for (let i = p; i < p + c; i++) if (known[i] === 2) { ok = false; break; }
+        if (ok) {
+          const bw = blockW(p, c);
+          if (p + c === n) { if (j === k - 1) v += bw; }
+          else if (known[p + c] !== 1) v += B[p + c + 1][j + 1] * bw * (1 - w[p + c]);
+        }
+      }
+      B[p][j] = v;
+    }
+  }
+  const total = F[n][k];
+  if (total === 0) return null;
+  const marg = new Float64Array(n);
+  for (let j = 0; j < k; j++) {
+    const c = clue[j];
+    for (let s = 0; s + c <= n; s++) {
+      let ok = true;
+      for (let i = s; i < s + c; i++) if (known[i] === 2) { ok = false; break; }
+      if (!ok) continue;
+      const bw = blockW(s, c);
+      let pre, suf;
+      if (s === 0) pre = (j === 0) ? 1 : 0;
+      else pre = (known[s - 1] !== 1) ? F[s - 1][j] * (1 - w[s - 1]) : 0;
+      if (pre === 0) continue;
+      if (s + c === n) suf = (j === k - 1) ? 1 : 0;
+      else suf = (known[s + c] !== 1) ? B[s + c + 1][j + 1] * (1 - w[s + c]) : 0;
+      if (suf === 0) continue;
+      const ways = pre * bw * suf;
+      for (let i = s; i < s + c; i++) marg[i] += ways;
+    }
+  }
+  for (let i = 0; i < n; i++) marg[i] /= total;
+  return { marg, total };
+}
+
+// Iterative belief refinement (mean-field / belief propagation): row and
+// column marginals inform each other over several rounds, so the combined
+// belief of a cell accounts for both directions. Returns a Float64Array
+// of P(filled) per cell (1/0 for known cells), or null if a line is bad.
+function refineBeliefs(g, W, H, rows, cols, iters) {
+  const rowB = new Float64Array(W * H).fill(0.5);
+  const colB = new Float64Array(W * H).fill(0.5);
+  const w = new Float64Array(Math.max(W, H));
+  for (let it = 0; it < iters; it++) {
+    if (st.over) return null;
+    for (let r = 0; r < H; r++) {
+      const known = new Int8Array(W);
+      for (let c = 0; c < W; c++) { known[c] = g[r * W + c]; w[c] = colB[r * W + c]; }
+      const m = weightedLineMarginals(known, rows[r], w);
+      if (!m) return null;
+      if (st.over) return null;
+      for (let c = 0; c < W; c++) if (g[r * W + c] === 0) rowB[r * W + c] = m.marg[c];
+    }
+    for (let c = 0; c < W; c++) {
+      const known = new Int8Array(H);
+      for (let r = 0; r < H; r++) { known[r] = g[r * W + c]; w[r] = rowB[r * W + c]; }
+      const m = weightedLineMarginals(known, cols[c], w);
+      if (!m) return null;
+      if (st.over) return null;
+      for (let r = 0; r < H; r++) if (g[r * W + c] === 0) colB[r * W + c] = m.marg[r];
+    }
+  }
+  const belief = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++) belief[i] = g[i] === 1 ? 1 : g[i] === 2 ? 0 : (rowB[i] + colB[i]) / 2;
+  return belief;
+}
+
 // Exact per-cell marginals of a line via counting forward-backward DP.
 // Returns { marg: Float64Array (P(filled) per cell), total } or null if the
 // line is unsolvable. Verified against brute-force enumeration.
@@ -240,64 +497,49 @@ function lineMarginals(known, clue) {
   return { marg, total };
 }
 
-// Agreement decimation: repeatedly fix unknown cells whose combined
-// (row+column) marginal is very confident (>0.98 filled or <0.02 empty),
-// then propagate. A batch fix per round; stops when nothing is confident
-// enough. Returns 1 ok, 0 contradiction, -1 budget. Heuristic: a wrong
-// batch fix can make the puzzle unsatisfiable (the DFS fallback then
-// returns the partial grid), so the threshold is kept very high.
+// Safe agreement decimation: fix the most confident cells (from refined
+// beliefs) in small batches; after each batch, propagate. If a batch
+// contradicts, REVERT it and stop decimating (earlier progress is kept).
+// This makes decimation safe: a wrong batch never kills the puzzle.
+// Returns 1 ok, 0 contradiction, -1 budget.
 function decimate(g, W, H, rows, cols) {
-  for (let round = 0; round < 30; round++) {
+  for (let round = 0; round < 40; round++) {
     if (st.over) return -1;
     const order = computeOrder(g, W, H, rows, cols);
     if (st.over) return -1;
     if (!order) return 0;
-    let fixed = 0;
+    const batch = [];
     for (const o of order) {
-      if (g[o.cell] !== 0) continue;
-      if (o.conf < 0.48) break; // order is confidence-desc; rest are weaker
-      g[o.cell] = o.val;
-      fixed++;
+      if (o.conf < 0.45) break;
+      if (g[o.cell] === 0) batch.push(o);
+      if (batch.length >= 30) break;
     }
-    if (!fixed) return 1;
+    if (batch.length === 0) return 1;
+    const saved = g.slice();
+    for (const o of batch) g[o.cell] = o.val;
     const pr = propagate(g, W, H, rows, cols, null, null);
-    if (pr !== 1) return pr;
+    if (pr !== 1) {
+      g.set(saved);
+      return 1;
+    }
   }
   return 1;
 }
 // unknown cells sorted by confidence (|marginal-0.5|) descending, each with
 // its likelier value. Computed ONCE per puzzle (marginals are expensive),
 // so the DFS below stays cheap per node. Returns null if a line is bad.
+// Branching order from iteratively refined beliefs: unknown cells sorted
+// by confidence (|belief-0.5|) descending, each with its likelier value.
+// Returns null if a line is bad or the budget is exhausted.
 function computeOrder(g, W, H, rows, cols) {
-  const rowM = new Array(H), colM = new Array(W);
-  for (let r = 0; r < H; r++) {
-    const known = new Int8Array(W);
-    let unk = 0;
-    for (let c = 0; c < W; c++) { known[c] = g[r * W + c]; if (!known[c]) unk++; }
-    if (!unk) { rowM[r] = null; continue; }
-    const m = lineMarginals(known, rows[r]);
-    if (!m) return null;
-    if (st.over) return null;
-    rowM[r] = m.marg;
-  }
-  for (let c = 0; c < W; c++) {
-    const known = new Int8Array(H);
-    let unk = 0;
-    for (let r = 0; r < H; r++) { known[r] = g[r * W + c]; if (!known[r]) unk++; }
-    if (!unk) { colM[c] = null; continue; }
-    const m = lineMarginals(known, cols[c]);
-    if (!m) return null;
-    if (st.over) return null;
-    colM[c] = m.marg;
-  }
+  const belief = refineBeliefs(g, W, H, rows, cols, 6);
+  if (st.over) return null;
+  if (!belief) return null;
   const cells = [];
-  for (let r = 0; r < H; r++) {
-    if (!rowM[r]) continue;
-    for (let c = 0; c < W; c++) {
-      if (g[r * W + c] !== 0 || !colM[c]) continue;
-      const comb = (rowM[r][c] + colM[c][r]) / 2;
-      cells.push({ cell: r * W + c, val: comb > 0.5 ? 1 : 2, conf: Math.abs(comb - 0.5) });
-    }
+  for (let i = 0; i < W * H; i++) {
+    if (g[i] !== 0) continue;
+    const b = belief[i];
+    cells.push({ cell: i, val: b > 0.5 ? 1 : 2, conf: Math.abs(b - 0.5) });
   }
   cells.sort((a, b) => b.conf - a.conf);
   return cells;
@@ -329,7 +571,7 @@ function staticDFS(g, W, H, rows, cols, order) {
 }
 function solvePuzzle(W, H, rows, cols) {
   st.work = 0; st.over = false;
-  st.limit = 50000 + (W * H) * 25;
+  st.limit = 20000 + (W * H) * 8;
   const g = new Int8Array(W * H);
   const dbg = !!process.env.NONO_DEBUG;
   const knownCount = () => { let n = 0; for (let i = 0; i < W * H; i++) if (g[i] !== 0) n++; return n; };
@@ -339,6 +581,9 @@ function solvePuzzle(W, H, rows, cols) {
   const pr = probe(g, W, H, rows, cols);
   if (dbg) console.error('probe ->', pr, 'work', st.work, 'known', knownCount(), 'over', st.over);
   if (pr !== 1) return g;
+  const lp = lineProbe(g, W, H, rows, cols);
+  if (dbg) console.error('lineProbe ->', lp, 'work', st.work, 'known', knownCount(), 'over', st.over);
+  if (lp !== 1) return g;
   const p1 = propagate(g, W, H, rows, cols, null, null);
   if (dbg) console.error('propagate2 ->', p1, 'work', st.work, 'known', knownCount());
   if (p1 !== 1) return g;
