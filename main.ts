@@ -301,7 +301,7 @@ function probe(g, W, H, rows, cols) {
     for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) if (g[r * W + c] === 0) { ru[r]++; cu[c]++; }
     const cells = [];
     for (let i = 0; i < W * H; i++) if (g[i] === 0) cells.push(i);
-    cells.sort((a, b) => (ru[(a / W) | 0] + cu[a % W]) - (ru[(b / W) | 0] + cu[b % W]));
+    cells.sort((a, b) => (ru[(a / W) | 0] + cu[a % W]) - (ru[(b / W) | 0] + cu[b % W]) || a - b);
     let changed = false;
     for (const i of cells.slice(0, 1000)) {
       if (g[i] !== 0) continue;
@@ -1029,19 +1029,34 @@ function solvePuzzle(W, H, rows, cols) {
 
 
 for (const id of readdirSync(I).sort()) {
-  const lines = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').split('\n');
-  const [width, height] = lines[0].split(' ').map(Number);
-  const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
-  const rows = lines.slice(1, 1 + height).map(clue);
-  const cols = lines.slice(1 + height, 1 + height + width).map(clue);
-  const g = solvePuzzle(width, height, rows, cols);
-  const out = [];
-  for (let r = 0; r < height; r++) {
-    let s = '';
-    for (let c = 0; c < width; c++) s += g[r * width + c] === 1 ? '#' : '.';
-    out.push(s);
+  let width = 0, height = 0;
+  try {
+    const lines = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').split('\n');
+    [width, height] = lines[0].split(' ').map(Number);
+    const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
+    const rows = lines.slice(1, 1 + height).map(clue);
+    const cols = lines.slice(1 + height, 1 + height + width).map(clue);
+    const g = solvePuzzle(width, height, rows, cols);
+    const out = [];
+    for (let r = 0; r < height; r++) {
+      let s = '';
+      for (let c = 0; c < width; c++) s += g[r * width + c] === 1 ? '#' : '.';
+      out.push(s);
+    }
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'solution.txt'), out.join('\n') + '\n');
+  } catch (e) {
+    // One bad puzzle must never kill the whole run: answer it with a
+    // format-valid all-empty grid (0 points for that puzzle only) and
+    // continue with the next puzzle. If the dimensions themselves could
+    // not be parsed, there is no valid grid to write — skip it.
+    if (Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0) {
+      try {
+        const blank = Array.from({ length: height }, () => '.'.repeat(width)).join('\n') + '\n';
+        mkdirSync(join(O, id), { recursive: true });
+        writeFileSync(join(O, id, 'solution.txt'), blank);
+      } catch {}
+    }
   }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), out.join('\n') + '\n');
 }
 
