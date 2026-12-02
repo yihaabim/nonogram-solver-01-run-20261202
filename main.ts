@@ -279,10 +279,10 @@ function propagate(g, W, H, rows, cols, initR, initC) {
 // Probes are capped (PROBE_MAX) so the DFS keeps budget. Returns 1 ok,
 // 0 contradiction, -1 budget exhausted.
 const PROBE_MAX = 10000;
-function probe(g, W, H, rows, cols) {
+function probe(g, W, H, rows, cols, cap) {
   let probes = 0;
   for (let round = 0; round < 20; round++) {
-    if (st.over || probes >= PROBE_MAX) return st.over ? -1 : 1;
+    if (st.over || probes >= PROBE_MAX || st.work > cap) return st.over ? -1 : 1;
     // order unknown cells by (row unknowns + col unknowns), ascending
     const ru = new Int16Array(H), cu = new Int16Array(W);
     for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) if (g[r * W + c] === 0) { ru[r]++; cu[c]++; }
@@ -292,7 +292,7 @@ function probe(g, W, H, rows, cols) {
     let changed = false;
     for (const i of cells.slice(0, 1000)) {
       if (g[i] !== 0) continue;
-      if (st.over || probes >= PROBE_MAX) return st.over ? -1 : 1;
+      if (st.over || probes >= PROBE_MAX || st.work > cap) return st.over ? -1 : 1;
       const r = (i / W) | 0, c = i % W;
       probes++;
       const g1 = g.slice(); g1[i] = 1;
@@ -1128,7 +1128,13 @@ function solvePuzzle(W, H, rows, cols) {
   // budget (i010 starved at 65000 units before decimateBP ran); skip it
   // there. BP+decimation is the path for big puzzles (STRATEGY-BIG §2.3.2).
   const big = Math.max(W, H) >= 60;
-  const pr = big ? 1 : probe(g, W, H, rows, cols);
+  // Medium (40-59) puzzles: probing can burn the whole legacy budget
+  // while forcing almost nothing (test4-i006: 52076 units for 228 cells,
+  // starving searchBig). Cap probing at 20000 work units there so the
+  // BP search keeps budget; small puzzles probe cheaply (uncapped) and
+  // i005's 17930-unit probe still fits under the cap.
+  const probeCap = (Math.max(W, H) >= 40 && !big) ? st.work + 20000 : Infinity;
+  const pr = big ? 1 : probe(g, W, H, rows, cols, probeCap);
   if (dbg) console.error('probe ->', pr, 'work', st.work, 'known', knownCount(), 'over', st.over);
   if (pr !== 1) return g;
   const lp = lineProbe(g, W, H, rows, cols);
