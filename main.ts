@@ -11,7 +11,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Cell: 0 unknown, 1 filled, 2 empty.
-const st = { work: 0, limit: 60000, over: false, bpWork: 0, bpLimit: 1e12, bpOver: false };
+const st = { work: 0, limit: 60000, over: false, bpWork: 0, bpLimit: 1e12, bpOver: false, bpNodes: 0 };
 
 // Exact line solver. known: Int8Array(n), clue: number[].
 // Returns { bad: true } on contradiction, else { bad: false, forced } where
@@ -775,6 +775,81 @@ function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
   return { belief, converged, sweeps, over: false };
 }
 
+// ---------- BP-guided decimation with backtracking (STRATEGY-BIG §2.3, §2.5) ----------
+// One node: run BP (warm-start), take up to 8 independent cells with belief
+// >= 0.95 (no two sharing a row or column), set them to their likelier
+// value, propagate. On contradiction: revert the group and branch the most
+// confident cell to its OPPOSITE value. If that contradicts too, or a deeper
+// subtree is exhausted, backtrack (return 0) so the caller tries its own
+// alternative. BP only guides; propagate decides.
+// Returns 1 (solved, or stuck: no cell confident enough), 0 (contradiction,
+// subtree exhausted — grid restored to entry state), -1 (budget exhausted).
+const BP_DECIMATE_NODES = 200;
+const BP_GROUP_MAX = 8;
+const BP_GROUP_CONF = 0.45; // belief >= 0.95
+const BP_STUCK_CONF = 0.40; // belief < 0.90 -> no decimation, go to DFS
+
+function decimateRec(g, W, H, rows, cols, msg, first) {
+  if (st.over || st.bpOver || st.bpNodes >= BP_DECIMATE_NODES) return -1;
+  let unk = 0;
+  for (let i = 0; i < W * H; i++) if (g[i] === 0) unk++;
+  if (unk === 0) return 1;
+  st.bpNodes++;
+  const res = bpRun(g, W, H, rows, cols, msg, first ? 40 : 10, 0.5);
+  if (res === null) return 0;
+  if (res.over) return -1;
+  const belief = res.belief;
+  const cands = [];
+  for (let i = 0; i < W * H; i++) {
+    if (g[i] !== 0) continue;
+    const conf = Math.abs(belief[i] - 0.5);
+    if (conf >= BP_STUCK_CONF) cands.push({ cell: i, conf, val: belief[i] > 0.5 ? 1 : 2 });
+  }
+  if (cands.length === 0) return 1; // stuck: nothing confident enough
+  cands.sort((a, b) => b.conf - a.conf || a.cell - b.cell);
+  // independent group: up to 8 cells, belief >= 0.95, no shared row/col
+  const usedR = new Uint8Array(H), usedC = new Uint8Array(W);
+  const group = [];
+  for (const cd of cands) {
+    if (group.length >= BP_GROUP_MAX) break;
+    if (cd.conf < BP_GROUP_CONF && group.length > 0) break;
+    const r = (cd.cell / W) | 0, c = cd.cell % W;
+    if (usedR[r] || usedC[c]) continue;
+    usedR[r] = 1; usedC[c] = 1;
+    group.push(cd);
+  }
+  const saved = g.slice();
+  const savedR = msg.r2c.slice(), savedC = msg.c2r.slice();
+  const restore = () => { g.set(saved); msg.r2c.set(savedR); msg.c2r.set(savedC); };
+  // try the group
+  for (const cd of group) g[cd.cell] = cd.val;
+  const pr = propagate(g, W, H, rows, cols, null, null);
+  if (pr === 1) {
+    const r = decimateRec(g, W, H, rows, cols, msg, false);
+    if (r !== 0) return r;
+    restore();
+  } else if (pr === -1) { restore(); return -1; }
+  else restore();
+  // group failed (now or deeper): branch the most confident cell to its opposite
+  const x = group[0];
+  g[x.cell] = 3 - x.val;
+  const pr2 = propagate(g, W, H, rows, cols, null, null);
+  if (pr2 === 1) {
+    const r = decimateRec(g, W, H, rows, cols, msg, false);
+    if (r !== 0) return r;
+    restore();
+    return 0;
+  }
+  restore();
+  if (pr2 === -1) return -1;
+  return 0;
+}
+
+function decimateBP(g, W, H, rows, cols) {
+  const msg = bpInitMsg(g, W, H);
+  return decimateRec(g, W, H, rows, cols, msg, true);
+}
+
 // Safe agreement decimation: fix the most confident cells (from refined
 // beliefs) in small batches; after each batch, propagate. If a batch
 // contradicts, REVERT it and stop decimating (earlier progress is kept).
@@ -850,6 +925,8 @@ function staticDFS(g, W, H, rows, cols, order) {
 function solvePuzzle(W, H, rows, cols) {
   st.work = 0; st.over = false;
   st.limit = 65000;
+  st.bpWork = 0; st.bpOver = false; st.bpNodes = 0;
+  st.bpLimit = 400000000;
   const g = new Int8Array(W * H);
   const dbg = !!process.env.NONO_DEBUG;
   const knownCount = () => { let n = 0; for (let i = 0; i < W * H; i++) if (g[i] !== 0) n++; return n; };
@@ -865,9 +942,9 @@ function solvePuzzle(W, H, rows, cols) {
   const p1 = propagate(g, W, H, rows, cols, null, null);
   if (dbg) console.error('propagate2 ->', p1, 'work', st.work, 'known', knownCount());
   if (p1 !== 1) return g;
-  const dc = decimate(g, W, H, rows, cols);
-  if (dbg) console.error('decimate ->', dc, 'work', st.work, 'known', knownCount(), 'over', st.over);
-  if (dc !== 1) return g;
+  const dc = decimateBP(g, W, H, rows, cols);
+  if (dbg) console.error('decimateBP ->', dc, 'work', st.work, 'bpWork', st.bpWork, 'bpNodes', st.bpNodes, 'known', knownCount(), 'over', st.over, 'bpOver', st.bpOver);
+  if (dc === -1) return g;
   const p2 = propagate(g, W, H, rows, cols, null, null);
   if (p2 !== 1) return g;
   const order = computeOrder(g, W, H, rows, cols);
