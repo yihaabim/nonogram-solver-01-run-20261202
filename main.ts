@@ -571,7 +571,7 @@ function staticDFS(g, W, H, rows, cols, order) {
 }
 function solvePuzzle(W, H, rows, cols) {
   st.work = 0; st.over = false;
-  st.limit = 20000 + (W * H) * 8;
+  st.limit = 80000;
   const g = new Int8Array(W * H);
   const dbg = !!process.env.NONO_DEBUG;
   const knownCount = () => { let n = 0; for (let i = 0; i < W * H; i++) if (g[i] !== 0) n++; return n; };
