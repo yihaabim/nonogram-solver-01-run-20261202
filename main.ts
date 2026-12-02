@@ -11,7 +11,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Cell: 0 unknown, 1 filled, 2 empty.
-const st = { work: 0, limit: 60000, over: false, bpWork: 0, bpLimit: 1e12, bpOver: false, bpNodes: 0 };
+const st = { work: 0, limit: 60000, over: false, bpWork: 0, bpLimit: 1e12, bpOver: false, searchNodes: 0 };
 
 // Exact line solver. known: Int8Array(n), clue: number[].
 // Returns { bad: true } on contradiction, else { bad: false, forced } where
@@ -704,18 +704,20 @@ function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
   let prev = null, belief = bpBelief(g, W, H, msg);
   let converged = false, sweeps = 0;
   for (let sweep = 0; sweep < maxSweeps; sweep++) {
-    // row pass: incoming = col->cell message; outgoing -> row->cell
+    // row pass: incoming = col->cell message; outgoing -> row->cell.
+    // Known cells get their fixed messages here; a fully-known line is
+    // skipped (its factor message cannot change anything, and skipping
+    // makes BP cheap on nearly-solved grids, e.g. DFS nodes).
     for (let r = 0; r < H; r++) {
+      let unk = 0;
       for (let c = 0; c < W; c++) {
         const i = r * W + c;
         scr.known[c] = g[i];
-        if (g[i] === 1) { scr.inL0[c] = -Infinity; scr.inL1[c] = 0; }
-        else if (g[i] === 2) { scr.inL0[c] = 0; scr.inL1[c] = -Infinity; }
-        else { scr.inL0[c] = msg.c2r[i * 2]; scr.inL1[c] = msg.c2r[i * 2 + 1]; }
+        if (g[i] === 1) { scr.inL0[c] = -Infinity; scr.inL1[c] = 0; msg.r2c[i * 2] = -Infinity; msg.r2c[i * 2 + 1] = 0; }
+        else if (g[i] === 2) { scr.inL0[c] = 0; scr.inL1[c] = -Infinity; msg.r2c[i * 2] = 0; msg.r2c[i * 2 + 1] = -Infinity; }
+        else { scr.inL0[c] = msg.c2r[i * 2]; scr.inL1[c] = msg.c2r[i * 2 + 1]; unk++; }
       }
-      // NOTE: pass subarrays of the exact line length — scr.known/inL/outL
-      // are reusable buffers sized max(W,H); known.length is the line
-      // length, so a longer buffer would read stale cells as extra cells.
+      if (unk === 0) continue;
       if (!bpFactorMessage(scr.known.subarray(0, W), rows[r], scr.inL0.subarray(0, W), scr.inL1.subarray(0, W), scr.outL0.subarray(0, W), scr.outL1.subarray(0, W), scr)) {
         if (process.env.NONO_DEBUG_BP) console.error('DBG bpRun row fail r=' + r + ' sweep=' + sweep + ' bpOver=' + st.bpOver + ' bpWork=' + st.bpWork + ' known=' + Array.from(scr.known).join('') + ' clue=' + rows[r].join(','));
         if (st.bpOver) return { belief, converged: false, sweeps, over: true };
@@ -723,26 +725,25 @@ function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
       }
       for (let c = 0; c < W; c++) {
         const i = r * W + c;
-        if (g[i] === 1) { msg.r2c[i * 2] = -Infinity; msg.r2c[i * 2 + 1] = 0; }
-        else if (g[i] === 2) { msg.r2c[i * 2] = 0; msg.r2c[i * 2 + 1] = -Infinity; }
-        else {
-          const n0 = alpha * scr.outL0[c] + (1 - alpha) * msg.r2c[i * 2];
-          const n1 = alpha * scr.outL1[c] + (1 - alpha) * msg.r2c[i * 2 + 1];
-          const z = lse2(n0, n1);
-          msg.r2c[i * 2] = n0 - z;
-          msg.r2c[i * 2 + 1] = n1 - z;
-        }
+        if (g[i] !== 0) continue;
+        const n0 = alpha * scr.outL0[c] + (1 - alpha) * msg.r2c[i * 2];
+        const n1 = alpha * scr.outL1[c] + (1 - alpha) * msg.r2c[i * 2 + 1];
+        const z = lse2(n0, n1);
+        msg.r2c[i * 2] = n0 - z;
+        msg.r2c[i * 2 + 1] = n1 - z;
       }
     }
     // col pass: incoming = row->cell message; outgoing -> col->cell
     for (let c = 0; c < W; c++) {
+      let unk = 0;
       for (let r = 0; r < H; r++) {
         const i = r * W + c;
         scr.known[r] = g[i];
-        if (g[i] === 1) { scr.inL0[r] = -Infinity; scr.inL1[r] = 0; }
-        else if (g[i] === 2) { scr.inL0[r] = 0; scr.inL1[r] = -Infinity; }
-        else { scr.inL0[r] = msg.r2c[i * 2]; scr.inL1[r] = msg.r2c[i * 2 + 1]; }
+        if (g[i] === 1) { scr.inL0[r] = -Infinity; scr.inL1[r] = 0; msg.c2r[i * 2] = -Infinity; msg.c2r[i * 2 + 1] = 0; }
+        else if (g[i] === 2) { scr.inL0[r] = 0; scr.inL1[r] = -Infinity; msg.c2r[i * 2] = 0; msg.c2r[i * 2 + 1] = -Infinity; }
+        else { scr.inL0[r] = msg.r2c[i * 2]; scr.inL1[r] = msg.r2c[i * 2 + 1]; unk++; }
       }
+      if (unk === 0) continue;
       if (!bpFactorMessage(scr.known.subarray(0, H), cols[c], scr.inL0.subarray(0, H), scr.inL1.subarray(0, H), scr.outL0.subarray(0, H), scr.outL1.subarray(0, H), scr)) {
         if (process.env.NONO_DEBUG_BP) console.error('DBG bpRun col fail c=' + c + ' sweep=' + sweep + ' bpOver=' + st.bpOver + ' bpWork=' + st.bpWork + ' known=' + Array.from(scr.known).join('') + ' clue=' + cols[c].join(','));
         if (st.bpOver) return { belief, converged: false, sweeps, over: true };
@@ -750,15 +751,12 @@ function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
       }
       for (let r = 0; r < H; r++) {
         const i = r * W + c;
-        if (g[i] === 1) { msg.c2r[i * 2] = -Infinity; msg.c2r[i * 2 + 1] = 0; }
-        else if (g[i] === 2) { msg.c2r[i * 2] = 0; msg.c2r[i * 2 + 1] = -Infinity; }
-        else {
-          const n0 = alpha * scr.outL0[r] + (1 - alpha) * msg.c2r[i * 2];
-          const n1 = alpha * scr.outL1[r] + (1 - alpha) * msg.c2r[i * 2 + 1];
-          const z = lse2(n0, n1);
-          msg.c2r[i * 2] = n0 - z;
-          msg.c2r[i * 2 + 1] = n1 - z;
-        }
+        if (g[i] !== 0) continue;
+        const n0 = alpha * scr.outL0[r] + (1 - alpha) * msg.c2r[i * 2];
+        const n1 = alpha * scr.outL1[r] + (1 - alpha) * msg.c2r[i * 2 + 1];
+        const z = lse2(n0, n1);
+        msg.c2r[i * 2] = n0 - z;
+        msg.c2r[i * 2 + 1] = n1 - z;
       }
     }
     sweeps++;
@@ -775,79 +773,272 @@ function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
   return { belief, converged, sweeps, over: false };
 }
 
-// ---------- BP-guided decimation with backtracking (STRATEGY-BIG §2.3, §2.5) ----------
-// One node: run BP (warm-start), take up to 8 independent cells with belief
-// >= 0.95 (no two sharing a row or column), set them to their likelier
-// value, propagate. On contradiction: revert the group and branch the most
-// confident cell to its OPPOSITE value. If that contradicts too, or a deeper
-// subtree is exhausted, backtrack (return 0) so the caller tries its own
-// alternative. BP only guides; propagate decides.
-// Returns 1 (solved, or stuck: no cell confident enough), 0 (contradiction,
-// subtree exhausted — grid restored to entry state), -1 (budget exhausted).
-const BP_DECIMATE_NODES = 200;
+// ---------- Unified backtracking search (STRATEGY-BIG §2.3 + §4.1) ----------
+// One recursive search instead of two separate phases (decimation, then
+// DFS): at each node, propagate; then BP (warm-start). If BP is confident
+// about cells, decimate an independent group (or branch the most confident
+// cell to its opposite on contradiction). If BP is not confident, probe
+// the node (line + cell) and branch on the most balanced cell. This matters
+// because a wrong decimation guess can leave a residual that is
+// line-consistent yet globally unsatisfiable — only a search that can
+// backtrack INTO the decimation decision can recover from that.
+// A null return means "this subtree is exhausted"; the caller restores
+// grid+messages and tries its own alternative. BP never prunes: a BP
+// contradiction falls back to exact marginals for branching.
+// Returns the solved grid or null.
+const SEARCH_NODES = 500;
 const BP_GROUP_MAX = 8;
 const BP_GROUP_CONF = 0.45; // belief >= 0.95
-const BP_STUCK_CONF = 0.40; // belief < 0.90 -> no decimation, go to DFS
+const BP_STUCK_CONF = 0.45; // belief < 0.95 -> no decimation, go to probing/branching
 
-function decimateRec(g, W, H, rows, cols, msg, first) {
-  if (st.over || st.bpOver || st.bpNodes >= BP_DECIMATE_NODES) return -1;
+function searchRec(g, W, H, rows, cols, msg, first, depth, seedR, seedC, parentBelief) {
+  if (st.over || st.bpOver || st.searchNodes >= SEARCH_NODES) return null;
+  st.searchNodes++;
+  const dbg = !!process.env.NONO_DEBUG;
+  // seedR/seedC: which lines changed since the parent propagated (null =
+  // full re-propagate; [] = parent already propagated to a fixed point,
+  // so this is a no-op that only confirms the fixed point holds).
+  const pr = propagate(g, W, H, rows, cols, seedR, seedC);
+  if (pr !== 1) return null;
   let unk = 0;
   for (let i = 0; i < W * H; i++) if (g[i] === 0) unk++;
-  if (unk === 0) return 1;
-  st.bpNodes++;
-  const res = bpRun(g, W, H, rows, cols, msg, first ? 40 : 10, 0.5);
-  if (res === null) return 0;
-  if (res.over) return -1;
-  const belief = res.belief;
-  const cands = [];
+  if (unk === 0) return g;
+  // BP beliefs (warm-start), refreshed only at even depths: after a group
+  // of <=8 cells is set, the remaining cells' beliefs barely move, so the
+  // parent's belief stays a good guide for one more node. This halves the
+  // BP cost, which dominates the wall. A null here is a BP artifact, not
+  // a proof of unsatisfiability: fall through with belief=null (probing /
+  // branching with the exact-marginal fallback decides).
+  let belief = parentBelief || null;
+  if (!belief || depth % 4 === 0) {
+    const res = bpRun(g, W, H, rows, cols, msg, first ? 40 : 10, 0.5);
+    if (res && res.over) return null;
+    belief = res ? res.belief : null;
+  }
+  const savedMsgR = msg.r2c.slice(), savedMsgC = msg.c2r.slice();
+  const restoreMsg = () => { msg.r2c.set(savedMsgR); msg.c2r.set(savedMsgC); };
+  if (belief) {
+    const cands = [];
+    for (let i = 0; i < W * H; i++) {
+      if (g[i] !== 0) continue;
+      const conf = Math.abs(belief[i] - 0.5);
+      if (conf >= BP_STUCK_CONF) cands.push({ cell: i, conf, val: belief[i] > 0.5 ? 1 : 2 });
+    }
+    if (cands.length > 0) {
+      cands.sort((a, b) => b.conf - a.conf || a.cell - b.cell);
+      const usedR = new Uint8Array(H), usedC = new Uint8Array(W);
+      const group = [];
+      for (const cd of cands) {
+        if (group.length >= BP_GROUP_MAX) break;
+        if (cd.conf < BP_GROUP_CONF && group.length > 0) break;
+        const r = (cd.cell / W) | 0, c = cd.cell % W;
+        if (usedR[r] || usedC[c]) continue;
+        usedR[r] = 1; usedC[c] = 1;
+        group.push(cd);
+      }
+      if (dbg) console.error('  search depth=' + depth + ' unk=' + unk + ' GROUP n=' + group.length + ' conf=' + group[0].conf.toFixed(3));
+      const saved = g.slice();
+      const seedR = [], seedC = [];
+      for (const cd of group) { seedR.push((cd.cell / W) | 0); seedC.push(cd.cell % W); }
+      for (const cd of group) g[cd.cell] = cd.val;
+      // Seeded propagate: only the group's rows/cols changed; the cascade
+      // follows forced cells. A full re-propagate here cost ~150 legacy
+      // units per node and starved the search budget.
+      const prG = propagate(g, W, H, rows, cols, seedR, seedC);
+      if (prG === 1) {
+        const s = searchRec(g, W, H, rows, cols, msg, false, depth + 1, [], [], belief);
+        if (s) return s;
+        g.set(saved); restoreMsg();
+      } else if (prG === -1) { g.set(saved); restoreMsg(); return null; }
+      else { g.set(saved); restoreMsg(); }
+      // group failed (now or deeper): branch the most confident cell to its opposite
+      const x = group[0];
+      g[x.cell] = 3 - x.val;
+      const prX = propagate(g, W, H, rows, cols, [(x.cell / W) | 0], [x.cell % W]);
+      if (prX === 1) {
+        const s = searchRec(g, W, H, rows, cols, msg, false, depth + 1, [], [], belief);
+        if (s) return s;
+        g.set(saved); restoreMsg();
+        return null;
+      }
+      g.set(saved); restoreMsg();
+      if (prX === -1) return null;
+      return null;
+    }
+  }
+  // No confident cells (or BP failed): node probing, then branch.
+  const lp = dfsLineProbe(g, W, H, rows, cols);
+  if (dbg) console.error('  search depth=' + depth + ' unk=' + unk + ' lineProbe=' + lp);
+  if (lp === 0) { restoreMsg(); return null; }
+  if (lp === -1) { restoreMsg(); return null; }
+  if (lp === 1) { const s = searchRec(g, W, H, rows, cols, msg, false, depth + 1, null, null, belief); if (s) return s; restoreMsg(); return null; }
+  const cp = dfsCellProbe(g, W, H, rows, cols);
+  if (dbg) console.error('  search depth=' + depth + ' unk=' + unk + ' cellProbe=' + cp);
+  if (cp === 0) { restoreMsg(); return null; }
+  if (cp === -1) { restoreMsg(); return null; }
+  if (cp === 1) { const s = searchRec(g, W, H, rows, cols, msg, false, depth + 1, null, null, belief); if (s) return s; restoreMsg(); return null; }
+  const b2 = belief || marginalBelief(g, W, H, rows, cols);
+  if (!b2) { restoreMsg(); return null; }
+  let bi = -1, bestBal = Infinity, bv = 1;
   for (let i = 0; i < W * H; i++) {
     if (g[i] !== 0) continue;
-    const conf = Math.abs(belief[i] - 0.5);
-    if (conf >= BP_STUCK_CONF) cands.push({ cell: i, conf, val: belief[i] > 0.5 ? 1 : 2 });
+    const bal = Math.abs(b2[i] - 0.5);
+    if (bal < bestBal || (bal === bestBal && i < bi)) { bestBal = bal; bi = i; bv = b2[i] > 0.5 ? 1 : 2; }
   }
-  if (cands.length === 0) return 1; // stuck: nothing confident enough
-  cands.sort((a, b) => b.conf - a.conf || a.cell - b.cell);
-  // independent group: up to 8 cells, belief >= 0.95, no shared row/col
-  const usedR = new Uint8Array(H), usedC = new Uint8Array(W);
-  const group = [];
-  for (const cd of cands) {
-    if (group.length >= BP_GROUP_MAX) break;
-    if (cd.conf < BP_GROUP_CONF && group.length > 0) break;
-    const r = (cd.cell / W) | 0, c = cd.cell % W;
-    if (usedR[r] || usedC[c]) continue;
-    usedR[r] = 1; usedC[c] = 1;
-    group.push(cd);
+  if (bi === -1) { restoreMsg(); return g; }
+  if (dbg) console.error('  search depth=' + depth + ' unk=' + unk + ' BRANCH cell=' + bi + ' belief=' + b2[bi].toFixed(3));
+  const r = (bi / W) | 0, c = bi % W;
+  for (const v of [bv, 3 - bv]) {
+    const g2 = g.slice();
+    g2[bi] = v;
+    const s = searchRec(g2, W, H, rows, cols, msg, false, depth + 1, [r], [c], belief);
+    if (s) return s;
+    if (st.over || st.bpOver || st.searchNodes >= SEARCH_NODES) { restoreMsg(); return null; }
   }
-  const saved = g.slice();
-  const savedR = msg.r2c.slice(), savedC = msg.c2r.slice();
-  const restore = () => { g.set(saved); msg.r2c.set(savedR); msg.c2r.set(savedC); };
-  // try the group
-  for (const cd of group) g[cd.cell] = cd.val;
-  const pr = propagate(g, W, H, rows, cols, null, null);
-  if (pr === 1) {
-    const r = decimateRec(g, W, H, rows, cols, msg, false);
-    if (r !== 0) return r;
-    restore();
-  } else if (pr === -1) { restore(); return -1; }
-  else restore();
-  // group failed (now or deeper): branch the most confident cell to its opposite
-  const x = group[0];
-  g[x.cell] = 3 - x.val;
-  const pr2 = propagate(g, W, H, rows, cols, null, null);
-  if (pr2 === 1) {
-    const r = decimateRec(g, W, H, rows, cols, msg, false);
-    if (r !== 0) return r;
-    restore();
-    return 0;
-  }
-  restore();
-  if (pr2 === -1) return -1;
-  return 0;
+  restoreMsg();
+  return null;
 }
 
-function decimateBP(g, W, H, rows, cols) {
-  const msg = bpInitMsg(g, W, H);
-  return decimateRec(g, W, H, rows, cols, msg, true);
+function searchBig(g, W, H, rows, cols, msg) {
+  return searchRec(g, W, H, rows, cols, msg, true, 0, null, null, null);
+}
+
+// ---------- Dynamic DFS (STRATEGY-BIG §4.1) ----------
+// Closer for the residual after decimation: at EVERY node it re-measures
+// (line probing on the most-constrained line, limited cell probing, then
+// a fresh warm-start BP belief) instead of following a static order.
+// BP here is only a branch-ordering heuristic: a BP contradiction falls
+// back to exact per-line marginals and NEVER prunes a subtree — only
+// propagate contradictions prune.
+// Returns the solved grid or null (contradiction / budget).
+const DYNAMIC_DFS_NODES = 300;
+const DFS_LINE_CAP = 50;
+const DFS_CELL_PROBES = 12;
+
+// One round of line probing on the most-constrained line (fewest
+// placements, cap 50): enumerate its placements, test each with
+// propagation, force the agreement of the survivors.
+// Returns 1 progress (cells forced), 0 contradiction, -1 budget,
+// 2 stuck (no line with 2..cap placements, or nothing forced).
+function dfsLineProbe(g, W, H, rows, cols) {
+  let best = null;
+  for (let r = 0; r < H; r++) {
+    const known = new Int8Array(W);
+    let unk = 0;
+    for (let c = 0; c < W; c++) { known[c] = g[r * W + c]; if (!known[c]) unk++; }
+    if (!unk) continue;
+    const n = countPlacements(known, rows[r], DFS_LINE_CAP);
+    if (st.over) return -1;
+    if (n === 0) return 0;
+    if (n === 1) continue;
+    if (!best || n < best.n) best = { row: true, idx: r, n, known };
+  }
+  for (let c = 0; c < W; c++) {
+    const known = new Int8Array(H);
+    let unk = 0;
+    for (let r = 0; r < H; r++) { known[r] = g[r * W + c]; if (!known[r]) unk++; }
+    if (!unk) continue;
+    const n = countPlacements(known, cols[c], DFS_LINE_CAP);
+    if (st.over) return -1;
+    if (n === 0) return 0;
+    if (n === 1) continue;
+    if (!best || n < best.n) best = { row: false, idx: c, n, known };
+  }
+  if (!best) return 2;
+  const placements = enumPlacements(best.known, best.row ? rows[best.idx] : cols[best.idx], DFS_LINE_CAP);
+  if (st.over) return -1;
+  if (!placements) return 2;
+  const survivors = [];
+  for (const pl of placements) {
+    if (st.over) return -1;
+    const g2 = g.slice();
+    if (best.row) {
+      const r = best.idx;
+      for (let c = 0; c < W; c++) g2[r * W + c] = pl[c] ? 1 : 2;
+      const pr = propagate(g2, W, H, rows, cols, [r], null);
+      if (pr === 1) survivors.push(pl);
+      else if (pr === -1) return -1;
+    } else {
+      const c = best.idx;
+      for (let r = 0; r < H; r++) g2[r * W + c] = pl[r] ? 1 : 2;
+      const pr = propagate(g2, W, H, rows, cols, null, [c]);
+      if (pr === 1) survivors.push(pl);
+      else if (pr === -1) return -1;
+    }
+  }
+  if (survivors.length === 0) return 0;
+  let changed = false;
+  const len = survivors[0].length;
+  for (let i = 0; i < len; i++) {
+    let allF = true, allE = true;
+    for (const pl of survivors) { if (pl[i] !== 1) allF = false; if (pl[i] !== 0) allE = false; }
+    if (best.row) {
+      const r = best.idx;
+      if (allF && g[r * W + i] === 0) { g[r * W + i] = 1; changed = true; }
+      else if (allE && g[r * W + i] === 0) { g[r * W + i] = 2; changed = true; }
+    } else {
+      const c = best.idx;
+      if (allF && g[i * W + c] === 0) { g[i * W + c] = 1; changed = true; }
+      else if (allE && g[i * W + c] === 0) { g[i * W + c] = 2; changed = true; }
+    }
+  }
+  return changed ? 1 : 2;
+}
+
+// Limited cell probing at a node: try both values for up to 20 unknown
+// cells on the most-constrained lines; a value that contradicts forces
+// the opposite. All forces from one pass are applied together (each is
+// individually forced, so their conjunction is sound).
+// Returns 1 progress, 0 contradiction, -1 budget, 2 stuck.
+function dfsCellProbe(g, W, H, rows, cols) {
+  const ru = new Int16Array(H), cu = new Int16Array(W);
+  for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) if (g[r * W + c] === 0) { ru[r]++; cu[c]++; }
+  const cells = [];
+  for (let i = 0; i < W * H; i++) if (g[i] === 0) cells.push(i);
+  cells.sort((a, b) => (ru[(a / W) | 0] + cu[a % W]) - (ru[(b / W) | 0] + cu[b % W]) || a - b);
+  const forced = [];
+  for (const i of cells.slice(0, DFS_CELL_PROBES)) {
+    if (st.over) return -1;
+    const r = (i / W) | 0, c = i % W;
+    const g1 = g.slice(); g1[i] = 1;
+    const p1 = propagate(g1, W, H, rows, cols, [r], [c]);
+    if (p1 === -1) return -1;
+    if (p1 === 0) { forced.push([i, 2]); continue; }
+    const g2 = g.slice(); g2[i] = 2;
+    const p2 = propagate(g2, W, H, rows, cols, [r], [c]);
+    if (p2 === -1) return -1;
+    if (p2 === 0) forced.push([i, 1]);
+  }
+  if (forced.length === 0) return 2;
+  for (const [i, v] of forced) g[i] = v;
+  return 1;
+}
+
+// Exact per-line marginals (row+col averaged) as the branching belief
+// when BP is unavailable or contradictory. BP never prunes: this fallback
+// is exact, so it cannot manufacture a contradiction.
+function marginalBelief(g, W, H, rows, cols) {
+  const rowB = new Float64Array(W * H).fill(0.5);
+  const colB = new Float64Array(W * H).fill(0.5);
+  for (let r = 0; r < H; r++) {
+    const known = new Int8Array(W);
+    for (let c = 0; c < W; c++) known[c] = g[r * W + c];
+    const m = lineMarginals(known, rows[r]);
+    if (st.over) return null;
+    if (!m) continue;
+    for (let c = 0; c < W; c++) if (g[r * W + c] === 0) rowB[r * W + c] = m.marg[c];
+  }
+  for (let c = 0; c < W; c++) {
+    const known = new Int8Array(H);
+    for (let r = 0; r < H; r++) known[r] = g[r * W + c];
+    const m = lineMarginals(known, cols[c]);
+    if (st.over) return null;
+    if (!m) continue;
+    for (let r = 0; r < H; r++) if (g[r * W + c] === 0) colB[r * W + c] = m.marg[r];
+  }
+  const belief = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++) belief[i] = g[i] === 1 ? 1 : g[i] === 2 ? 0 : (rowB[i] + colB[i]) / 2;
+  return belief;
 }
 
 // Safe agreement decimation: fix the most confident cells (from refined
@@ -925,7 +1116,7 @@ function staticDFS(g, W, H, rows, cols, order) {
 function solvePuzzle(W, H, rows, cols) {
   st.work = 0; st.over = false;
   st.limit = 65000;
-  st.bpWork = 0; st.bpOver = false; st.bpNodes = 0;
+  st.bpWork = 0; st.bpOver = false; st.searchNodes = 0;
   st.bpLimit = 400000000;
   const g = new Int8Array(W * H);
   const dbg = !!process.env.NONO_DEBUG;
@@ -946,9 +1137,10 @@ function solvePuzzle(W, H, rows, cols) {
   const p1 = propagate(g, W, H, rows, cols, null, null);
   if (dbg) console.error('propagate2 ->', p1, 'work', st.work, 'known', knownCount());
   if (p1 !== 1) return g;
-  const dc = decimateBP(g, W, H, rows, cols);
-  if (dbg) console.error('decimateBP ->', dc, 'work', st.work, 'bpWork', st.bpWork, 'bpNodes', st.bpNodes, 'known', knownCount(), 'over', st.over, 'bpOver', st.bpOver);
-  if (dc === -1) return g;
+  const msg = bpInitMsg(g, W, H);
+  const sb = searchBig(g, W, H, rows, cols, msg);
+  if (dbg) console.error('searchBig ->', sb ? 'SOLVED' : 'null', 'work', st.work, 'bpWork', st.bpWork, 'searchNodes', st.searchNodes, 'known', knownCount(), 'over', st.over, 'bpOver', st.bpOver);
+  if (sb) return sb;
   const p2 = propagate(g, W, H, rows, cols, null, null);
   if (p2 !== 1) return g;
   const order = computeOrder(g, W, H, rows, cols);
