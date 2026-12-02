@@ -279,10 +279,23 @@ function propagate(g, W, H, rows, cols, initR, initC) {
 // Probes are capped (PROBE_MAX) so the DFS keeps budget. Returns 1 ok,
 // 0 contradiction, -1 budget exhausted.
 const PROBE_MAX = 10000;
-function probe(g, W, H, rows, cols, cap) {
+function probe(g, W, H, rows, cols) {
+  // Marginal-yield gate: probing is only worth its work while each new
+  // round keeps forcing cells. practice-i005's marginal yield RISES
+  // (0.0054 -> 0.0061 -> 0.0144 -> cascade, 1848 cells by 52727 units)
+  // and solves; test4-i006's marginal yield DIES (0.0137 -> 0.0047 ->
+  // 0.0008) and starves the BP search. A cumulative-yield gate is wrong:
+  // i005's cumulative yield is still 0.0093 when its marginal is already
+  // accelerating. So stop only when the LAST round's marginal yield
+  // falls below 0.002 cells/unit (dForced*500 < dSpent) after 15000
+  // units spent, and hand the grid to the BP search.
+  const startWork = st.work;
+  let startKnown = 0;
+  for (let i = 0; i < W * H; i++) if (g[i] !== 0) startKnown++;
+  let prevSpent = 0, prevForced = 0;
   let probes = 0;
   for (let round = 0; round < 20; round++) {
-    if (st.over || probes >= PROBE_MAX || st.work > cap) return st.over ? -1 : 1;
+    if (st.over || probes >= PROBE_MAX) return st.over ? -1 : 1;
     // order unknown cells by (row unknowns + col unknowns), ascending
     const ru = new Int16Array(H), cu = new Int16Array(W);
     for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) if (g[r * W + c] === 0) { ru[r]++; cu[c]++; }
@@ -292,7 +305,7 @@ function probe(g, W, H, rows, cols, cap) {
     let changed = false;
     for (const i of cells.slice(0, 1000)) {
       if (g[i] !== 0) continue;
-      if (st.over || probes >= PROBE_MAX || st.work > cap) return st.over ? -1 : 1;
+      if (st.over || probes >= PROBE_MAX) return st.over ? -1 : 1;
       const r = (i / W) | 0, c = i % W;
       probes++;
       const g1 = g.slice(); g1[i] = 1;
@@ -315,6 +328,15 @@ function probe(g, W, H, rows, cols, cap) {
       }
     }
     if (!changed) break;
+    // Marginal-yield gate (see header): stop when the last round barely
+    // forced anything, keep the budget for the BP search.
+    const spent = st.work - startWork;
+    let known = 0;
+    for (let i = 0; i < W * H; i++) if (g[i] !== 0) known++;
+    const forced = known - startKnown;
+    if (process.env.NONO_DEBUG) console.error('  probe round', round, 'spent', spent, 'forced', forced, 'marginal', (forced - prevForced) + '/' + (spent - prevSpent));
+    if (spent > 15000 && (forced - prevForced) * 500 < (spent - prevSpent)) return 1;
+    prevSpent = spent; prevForced = forced;
   }
   return 1;
 }
@@ -1128,13 +1150,7 @@ function solvePuzzle(W, H, rows, cols) {
   // budget (i010 starved at 65000 units before decimateBP ran); skip it
   // there. BP+decimation is the path for big puzzles (STRATEGY-BIG §2.3.2).
   const big = Math.max(W, H) >= 60;
-  // Medium (40-59) puzzles: probing can burn the whole legacy budget
-  // while forcing almost nothing (test4-i006: 52076 units for 228 cells,
-  // starving searchBig). Cap probing at 20000 work units there so the
-  // BP search keeps budget; small puzzles probe cheaply (uncapped) and
-  // i005's 17930-unit probe still fits under the cap.
-  const probeCap = (Math.max(W, H) >= 40 && !big) ? st.work + 20000 : Infinity;
-  const pr = big ? 1 : probe(g, W, H, rows, cols, probeCap);
+  const pr = big ? 1 : probe(g, W, H, rows, cols);
   if (dbg) console.error('probe ->', pr, 'work', st.work, 'known', knownCount(), 'over', st.over);
   if (pr !== 1) return g;
   const lp = lineProbe(g, W, H, rows, cols);
