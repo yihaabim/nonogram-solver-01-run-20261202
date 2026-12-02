@@ -933,7 +933,11 @@ function solvePuzzle(W, H, rows, cols) {
   const p0 = propagate(g, W, H, rows, cols, null, null);
   if (dbg) console.error('propagate ->', p0, 'work', st.work, 'known', knownCount());
   if (p0 !== 1) return g;
-  const pr = probe(g, W, H, rows, cols);
+  // Probing finds nothing on loose 60+ puzzles and burns the whole legacy
+  // budget (i010 starved at 65000 units before decimateBP ran); skip it
+  // there. BP+decimation is the path for big puzzles (STRATEGY-BIG §2.3.2).
+  const big = Math.max(W, H) >= 60;
+  const pr = big ? 1 : probe(g, W, H, rows, cols);
   if (dbg) console.error('probe ->', pr, 'work', st.work, 'known', knownCount(), 'over', st.over);
   if (pr !== 1) return g;
   const lp = lineProbe(g, W, H, rows, cols);
