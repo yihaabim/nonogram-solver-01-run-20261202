@@ -11,7 +11,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Cell: 0 unknown, 1 filled, 2 empty.
-const st = { work: 0, limit: 60000, over: false };
+const st = { work: 0, limit: 60000, over: false, bpWork: 0, bpLimit: 1e12, bpOver: false };
 
 // Exact line solver. known: Int8Array(n), clue: number[].
 // Returns { bad: true } on contradiction, else { bad: false, forced } where
@@ -497,6 +497,284 @@ function lineMarginals(known, clue) {
   return { marg, total };
 }
 
+// ---------- Log-domain sum-product belief propagation (STRATEGY-BIG §2) ----------
+// Messages are log-probabilities over {0=empty, 1=filled}, stored per cell
+// and per direction: r2c = row-factor -> cell, c2r = col-factor -> cell.
+// The cell -> factor message is the opposite direction's factor -> cell
+// message (each cell has exactly two factors), so only two arrays are kept.
+// Known cells have fixed messages (log 1 for their value, -Infinity else)
+// and are never questioned by BP. Damping alpha mixes the new message with
+// the old one in log domain, then renormalizes. Sweep order is fixed
+// (rows ascending, then cols ascending); no randomness, no clock.
+
+const LOG_HALF = Math.log(0.5);
+
+// log(exp(a)+exp(b)), stable; -Infinity is the log of 0.
+function lse2(a, b) {
+  if (a === -Infinity) return b;
+  if (b === -Infinity) return a;
+  const m = a > b ? a : b;
+  const d = a > b ? a - b : b - a;
+  return d > 40 ? m : m + Math.log1p(Math.exp(-d));
+}
+
+// Scratch buffers for bpFactorMessage, sized by the largest line.
+// F/B are (maxN+1) x (maxK+1) flat tables, stride maxK+1; ps/pb are
+// prefix sums of the incoming log-1 messages (pb counts -Infinity cells,
+// so a block sum containing a forbidden cell stays -Infinity, never NaN).
+function bpScratch(maxN, maxK) {
+  const stride = maxK + 1;
+  return {
+    K: maxK,
+    F: new Float64Array((maxN + 1) * stride),
+    B: new Float64Array((maxN + 1) * stride),
+    ps: new Float64Array(maxN + 1),
+    pb: new Float64Array(maxN + 1),
+    known: new Int8Array(maxN),
+    inL0: new Float64Array(maxN), inL1: new Float64Array(maxN),
+    outL0: new Float64Array(maxN), outL1: new Float64Array(maxN),
+  };
+}
+
+// Factor -> variable message for ONE line, in log domain.
+// known: Int8Array(n) (0 unknown, 1 filled, 2 empty) — carried for the
+// interface; known-ness is encoded in inL0/inL1 (-Infinity for the
+// impossible value), so the DP never needs to read it. clue: number[].
+// inL0/inL1: Float64Array(n) = log incoming cell->factor message per cell.
+// outL0/outL1: Float64Array(n) = log outgoing factor->cell message,
+// normalized so exp(outL0)+exp(outL1) = 1. scr: bpScratch buffers.
+// Returns false when the line has no valid placement (contradiction) or
+// the BP work budget is exhausted (check st.bpOver to tell them apart).
+// The message EXCLUDES the cell's own incoming message (per-edge rule):
+//   m_f->x(0) = logsumexp_j (F[x][j] + B[x+1][j])
+//   m_f->x(1) = logsumexp over blocks j starting at s covering x of
+//               (prefix + gap + block cells except x + gap + suffix)
+// With uniform incoming messages this equals the exact line marginals.
+function bpFactorMessage(known, clue, inL0, inL1, outL0, outL1, scr) {
+  st.bpWork += (known.length + 1) * (clue.length + 1);
+  if (st.bpWork > st.bpLimit) { st.bpOver = true; return false; }
+  const n = known.length, k = clue.length, K = scr.K;
+  const F = scr.F, B = scr.B, ps = scr.ps, pb = scr.pb;
+  const stride = K + 1;
+  ps[0] = 0; pb[0] = 0;
+  for (let i = 0; i < n; i++) {
+    if (inL1[i] === -Infinity) { ps[i + 1] = ps[i]; pb[i + 1] = pb[i] + 1; }
+    else { ps[i + 1] = ps[i] + inL1[i]; pb[i + 1] = pb[i]; }
+  }
+  const blockSum = (s, e) => (pb[e] - pb[s] > 0) ? -Infinity : ps[e] - ps[s];
+  // forward: F[p*stride+j] = log weight of first p cells with j blocks placed
+  for (let p = 0; p <= n; p++) for (let j = 0; j <= k; j++) F[p * stride + j] = -Infinity;
+  F[0] = 0;
+  for (let p = 1; p <= n; p++) {
+    const prev = F[(p - 1) * stride];
+    F[p * stride] = prev === -Infinity ? -Infinity : prev + inL0[p - 1];
+  }
+  for (let j = 1; j <= k; j++) {
+    const c = clue[j - 1];
+    for (let p = 0; p <= n; p++) {
+      let v = -Infinity;
+      if (p > 0) {
+        const e = F[(p - 1) * stride + j];
+        if (e !== -Infinity) v = e + inL0[p - 1];
+      }
+      if (p >= c) {
+        let base = -Infinity;
+        if (p - c === 0) { if (j === 1) base = 0; }
+        else {
+          const f = F[(p - c - 1) * stride + j - 1];
+          if (f !== -Infinity) base = f + inL0[p - c - 1];
+        }
+        if (base !== -Infinity) {
+          const bw = blockSum(p - c, p);
+          if (bw !== -Infinity) v = lse2(v, base + bw);
+        }
+      }
+      F[p * stride + j] = v;
+    }
+  }
+  // backward: B[p*stride+j] = log weight of cells p..n-1 with j blocks placed
+  for (let p = 0; p <= n; p++) for (let j = 0; j <= k; j++) B[p * stride + j] = -Infinity;
+  B[n * stride + k] = 0;
+  for (let p = n - 1; p >= 0; p--) {
+    const nxt = B[(p + 1) * stride + k];
+    B[p * stride + k] = nxt === -Infinity ? -Infinity : nxt + inL0[p];
+  }
+  for (let j = k - 1; j >= 0; j--) {
+    const c = clue[j];
+    for (let p = n; p >= 0; p--) {
+      let v = -Infinity;
+      if (p < n) {
+        const e = B[(p + 1) * stride + j];
+        if (e !== -Infinity) v = e + inL0[p];
+      }
+      if (p + c <= n) {
+        let base = -Infinity;
+        if (p + c === n) { if (j === k - 1) base = 0; }
+        else {
+          const b = B[(p + c + 1) * stride + j + 1];
+          if (b !== -Infinity) base = inL0[p + c] + b;
+        }
+        if (base !== -Infinity) {
+          const bw = blockSum(p, p + c);
+          if (bw !== -Infinity) v = lse2(v, base + bw);
+        }
+      }
+      B[p * stride + j] = v;
+    }
+  }
+  if (F[n * stride + k] === -Infinity) return false;
+  for (let x = 0; x < n; x++) {
+    // value 0: x empty; prefix F[x][j] + suffix B[x+1][j]
+    let m0 = -Infinity;
+    for (let j = 0; j <= k; j++) {
+      const f = F[x * stride + j], b = B[(x + 1) * stride + j];
+      if (f !== -Infinity && b !== -Infinity) m0 = lse2(m0, f + b);
+    }
+    // value 1: x inside block j starting at s
+    let m1 = -Infinity;
+    for (let j = 0; j < k; j++) {
+      const c = clue[j];
+      const sLo = Math.max(0, x - c + 1), sHi = Math.min(x, n - c);
+      for (let s = sLo; s <= sHi; s++) {
+        let pre = -Infinity;
+        if (s === 0) { if (j === 0) pre = 0; }
+        else {
+          const f = F[(s - 1) * stride + j];
+          if (f !== -Infinity) pre = f + inL0[s - 1];
+        }
+        if (pre === -Infinity) continue;
+        const b1 = blockSum(s, x), b2 = blockSum(x + 1, s + c);
+        if (b1 === -Infinity || b2 === -Infinity) continue;
+        let suf = -Infinity;
+        if (s + c === n) { if (j === k - 1) suf = 0; }
+        else {
+          const b = B[(s + c + 1) * stride + j + 1];
+          if (b !== -Infinity) suf = inL0[s + c] + b;
+        }
+        if (suf === -Infinity) continue;
+        m1 = lse2(m1, pre + b1 + b2 + suf);
+      }
+    }
+    const z = lse2(m0, m1);
+    outL0[x] = m0 - z;
+    outL1[x] = m1 - z;
+  }
+  return true;
+}
+
+// Uniform initialization: unknown cells log 0.5, known cells fixed.
+// Returns { r2c, c2r } Float64Array(W*H*2).
+function bpInitMsg(g, W, H) {
+  const r2c = new Float64Array(W * H * 2), c2r = new Float64Array(W * H * 2);
+  for (let i = 0; i < W * H; i++) {
+    if (g[i] === 1) { r2c[i * 2] = -Infinity; r2c[i * 2 + 1] = 0; c2r[i * 2] = -Infinity; c2r[i * 2 + 1] = 0; }
+    else if (g[i] === 2) { r2c[i * 2] = 0; r2c[i * 2 + 1] = -Infinity; c2r[i * 2] = 0; c2r[i * 2 + 1] = -Infinity; }
+    else { r2c[i * 2] = LOG_HALF; r2c[i * 2 + 1] = LOG_HALF; c2r[i * 2] = LOG_HALF; c2r[i * 2 + 1] = LOG_HALF; }
+  }
+  return { r2c, c2r };
+}
+
+// Belief P(filled) per cell from the two factor->cell messages.
+// Known cells are exactly 1/0. A cell whose two messages contradict
+// (row says 1, column says 0) gets belief 0.5 — maximally uncertain —
+// instead of NaN; decimation/propagation decides it, never BP alone.
+function bpBelief(g, W, H, msg) {
+  const belief = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    if (g[i] === 1) { belief[i] = 1; continue; }
+    if (g[i] === 2) { belief[i] = 0; continue; }
+    const l0 = msg.r2c[i * 2] + msg.c2r[i * 2];
+    const l1 = msg.r2c[i * 2 + 1] + msg.c2r[i * 2 + 1];
+    const z = lse2(l0, l1);
+    belief[i] = z === -Infinity ? 0.5 : Math.exp(l1 - z);
+  }
+  return belief;
+}
+
+// Sweep loop with damping. msg is updated in place (warm-start: pass the
+// previous msg back in). Returns { belief, converged, sweeps, over } or
+// null on contradiction. Sweep order is fixed: rows ascending, then cols
+// ascending; the col pass reads the just-updated row messages
+// (Gauss-Seidel with fixed order, per STRATEGY-BIG §2.2).
+function bpRun(g, W, H, rows, cols, msg, maxSweeps, alpha) {
+  let maxK = 0;
+  for (const cl of rows) if (cl.length > maxK) maxK = cl.length;
+  for (const cl of cols) if (cl.length > maxK) maxK = cl.length;
+  const scr = bpScratch(Math.max(W, H), maxK);
+  let prev = null, belief = bpBelief(g, W, H, msg);
+  let converged = false, sweeps = 0;
+  for (let sweep = 0; sweep < maxSweeps; sweep++) {
+    // row pass: incoming = col->cell message; outgoing -> row->cell
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        const i = r * W + c;
+        scr.known[c] = g[i];
+        if (g[i] === 1) { scr.inL0[c] = -Infinity; scr.inL1[c] = 0; }
+        else if (g[i] === 2) { scr.inL0[c] = 0; scr.inL1[c] = -Infinity; }
+        else { scr.inL0[c] = msg.c2r[i * 2]; scr.inL1[c] = msg.c2r[i * 2 + 1]; }
+      }
+      // NOTE: pass subarrays of the exact line length — scr.known/inL/outL
+      // are reusable buffers sized max(W,H); known.length is the line
+      // length, so a longer buffer would read stale cells as extra cells.
+      if (!bpFactorMessage(scr.known.subarray(0, W), rows[r], scr.inL0.subarray(0, W), scr.inL1.subarray(0, W), scr.outL0.subarray(0, W), scr.outL1.subarray(0, W), scr)) {
+        if (process.env.NONO_DEBUG_BP) console.error('DBG bpRun row fail r=' + r + ' sweep=' + sweep + ' bpOver=' + st.bpOver + ' bpWork=' + st.bpWork + ' known=' + Array.from(scr.known).join('') + ' clue=' + rows[r].join(','));
+        if (st.bpOver) return { belief, converged: false, sweeps, over: true };
+        return null;
+      }
+      for (let c = 0; c < W; c++) {
+        const i = r * W + c;
+        if (g[i] === 1) { msg.r2c[i * 2] = -Infinity; msg.r2c[i * 2 + 1] = 0; }
+        else if (g[i] === 2) { msg.r2c[i * 2] = 0; msg.r2c[i * 2 + 1] = -Infinity; }
+        else {
+          const n0 = alpha * scr.outL0[c] + (1 - alpha) * msg.r2c[i * 2];
+          const n1 = alpha * scr.outL1[c] + (1 - alpha) * msg.r2c[i * 2 + 1];
+          const z = lse2(n0, n1);
+          msg.r2c[i * 2] = n0 - z;
+          msg.r2c[i * 2 + 1] = n1 - z;
+        }
+      }
+    }
+    // col pass: incoming = row->cell message; outgoing -> col->cell
+    for (let c = 0; c < W; c++) {
+      for (let r = 0; r < H; r++) {
+        const i = r * W + c;
+        scr.known[r] = g[i];
+        if (g[i] === 1) { scr.inL0[r] = -Infinity; scr.inL1[r] = 0; }
+        else if (g[i] === 2) { scr.inL0[r] = 0; scr.inL1[r] = -Infinity; }
+        else { scr.inL0[r] = msg.r2c[i * 2]; scr.inL1[r] = msg.r2c[i * 2 + 1]; }
+      }
+      if (!bpFactorMessage(scr.known.subarray(0, H), cols[c], scr.inL0.subarray(0, H), scr.inL1.subarray(0, H), scr.outL0.subarray(0, H), scr.outL1.subarray(0, H), scr)) {
+        if (process.env.NONO_DEBUG_BP) console.error('DBG bpRun col fail c=' + c + ' sweep=' + sweep + ' bpOver=' + st.bpOver + ' bpWork=' + st.bpWork + ' known=' + Array.from(scr.known).join('') + ' clue=' + cols[c].join(','));
+        if (st.bpOver) return { belief, converged: false, sweeps, over: true };
+        return null;
+      }
+      for (let r = 0; r < H; r++) {
+        const i = r * W + c;
+        if (g[i] === 1) { msg.c2r[i * 2] = -Infinity; msg.c2r[i * 2 + 1] = 0; }
+        else if (g[i] === 2) { msg.c2r[i * 2] = 0; msg.c2r[i * 2 + 1] = -Infinity; }
+        else {
+          const n0 = alpha * scr.outL0[r] + (1 - alpha) * msg.c2r[i * 2];
+          const n1 = alpha * scr.outL1[r] + (1 - alpha) * msg.c2r[i * 2 + 1];
+          const z = lse2(n0, n1);
+          msg.c2r[i * 2] = n0 - z;
+          msg.c2r[i * 2 + 1] = n1 - z;
+        }
+      }
+    }
+    sweeps++;
+    prev = belief;
+    belief = bpBelief(g, W, H, msg);
+    let maxD = 0;
+    for (let i = 0; i < W * H; i++) {
+      if (g[i] !== 0) continue;
+      const d = Math.abs(belief[i] - prev[i]);
+      if (d > maxD) maxD = d;
+    }
+    if (maxD < 1e-3) { converged = true; break; }
+  }
+  return { belief, converged, sweeps, over: false };
+}
+
 // Safe agreement decimation: fix the most confident cells (from refined
 // beliefs) in small batches; after each batch, propagate. If a batch
 // contradicts, REVERT it and stop decimating (earlier progress is kept).
@@ -598,6 +876,111 @@ function solvePuzzle(W, H, rows, cols) {
   const s = staticDFS(g, W, H, rows, cols, order);
   if (dbg) console.error('dfs ->', s ? 'SOLVED' : 'null', 'work', st.work, 'known', knownCount(), 'over', st.over);
   return s || g;
+}
+
+// ---------- Self-test (dev only; NONO_UNITTEST=1; deleted in Step 5 golf) ----------
+// (a) isolated line, uniform incoming: BP message must equal the exact
+//     lineMarginals. (b) on i001-i006 after propagate: beliefs of known
+//     cells are exactly 1/0, no NaN, all beliefs in [0,1], and a second
+//     bpRun from the same init is byte-identical (determinism).
+function nonoUnitTest() {
+  let failures = 0;
+  const ok = (name, cond) => {
+    if (!cond) { failures++; console.error('UNITTEST FAIL:', name); }
+    else console.error('UNITTEST ok:', name);
+  };
+  const parsePuzzle = (txt) => {
+    const lines = txt.split('\n');
+    const [W, H] = lines[0].split(' ').map(Number);
+    const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
+    return { W, H, rows: lines.slice(1, 1 + H).map(clue), cols: lines.slice(1 + H, 1 + H + W).map(clue) };
+  };
+  // (a) isolated lines
+  const cases = [
+    { known: [0, 0, 0, 0, 0], clue: [3] },
+    { known: [0, 0, 0, 0, 0, 0], clue: [2, 1] },
+    { known: [0, 0, 0, 0], clue: [] },
+    { known: [0, 0, 0, 0, 0], clue: [1, 1, 1] },
+    { known: [0, 1, 0, 0, 2], clue: [2, 1] },
+    { known: [0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], clue: [3, 2, 4, 1] },
+    { known: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], clue: [5] },
+    { known: [1, 0, 0, 0, 0, 0, 0, 0], clue: [4, 2] },
+  ];
+  for (let ci = 0; ci < cases.length; ci++) {
+    const { known, clue } = cases[ci];
+    const n = known.length;
+    const kArr = new Int8Array(known);
+    const exact = lineMarginals(kArr, clue);
+    if (!exact) { ok('line-a' + ci + ' exact exists', false); continue; }
+    const scr = bpScratch(n, clue.length);
+    const inL0 = new Float64Array(n), inL1 = new Float64Array(n);
+    const outL0 = new Float64Array(n), outL1 = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      if (known[i] === 1) { inL0[i] = -Infinity; inL1[i] = 0; }
+      else if (known[i] === 2) { inL0[i] = 0; inL1[i] = -Infinity; }
+      else { inL0[i] = LOG_HALF; inL1[i] = LOG_HALF; }
+    }
+    const good = bpFactorMessage(kArr, clue, inL0, inL1, outL0, outL1, scr);
+    if (!good) { ok('line-a' + ci + ' bp ok', false); continue; }
+    let maxD = 0, normBad = false;
+    for (let i = 0; i < n; i++) {
+      // Correct invariant: the BELIEF (factor message x the cell's own
+      // incoming message) equals the exact marginal. The factor message
+      // alone excludes the cell's own message by design (per-edge rule),
+      // so it must NOT be compared to the marginal directly when the
+      // cell is known.
+      const l0 = outL0[i] + inL0[i], l1 = outL1[i] + inL1[i];
+      const z = lse2(l0, l1);
+      const p1 = z === -Infinity ? 0.5 : Math.exp(l1 - z);
+      const d = Math.abs(p1 - exact.marg[i]);
+      if (d > maxD) maxD = d;
+      if (Math.abs(Math.exp(outL0[i]) + Math.exp(outL1[i]) - 1) > 1e-9) normBad = true;
+      if (Number.isNaN(p1)) normBad = true;
+    }
+    console.error('line-a' + ci + ' max|bp-exact|=' + maxD.toExponential(2));
+    ok('line-a' + ci + ' bp==exact (1e-9)', maxD < 1e-9 && !normBad);
+  }
+  // (b) i001-i006 after propagate
+  for (let pi = 1; pi <= 6; pi++) {
+    const id = 'i' + String(pi).padStart(3, '0');
+    const txt = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
+    const { W, H, rows, cols } = parsePuzzle(txt);
+    const g = new Int8Array(W * H);
+    st.work = 0; st.over = false; st.bpWork = 0; st.bpOver = false;
+    const p0 = propagate(g, W, H, rows, cols, null, null);
+    ok(id + ' propagate ok', p0 === 1);
+    let unk = 0;
+    for (let i = 0; i < W * H; i++) if (g[i] === 0) unk++;
+    const msg1 = bpInitMsg(g, W, H);
+    const r1 = bpRun(g, W, H, rows, cols, msg1, 60, 0.5);
+    ok(id + ' bpRun non-null', r1 !== null && !r1.over);
+    if (r1) {
+      let bad = false, knownBad = false;
+      for (let i = 0; i < W * H; i++) {
+        const b = r1.belief[i];
+        if (Number.isNaN(b) || b < 0 || b > 1) bad = true;
+        if (g[i] === 1 && b !== 1) knownBad = true;
+        if (g[i] === 2 && b !== 0) knownBad = true;
+      }
+      ok(id + ' beliefs sane (no NaN, in [0,1])', !bad);
+      ok(id + ' known cells exactly 1/0', !knownBad);
+      const msg2 = bpInitMsg(g, W, H);
+      const r2 = bpRun(g, W, H, rows, cols, msg2, 60, 0.5);
+      let det = !!r2;
+      if (r2) for (let i = 0; i < W * H; i++) if (r1.belief[i] !== r2.belief[i]) { det = false; break; }
+      ok(id + ' bpRun deterministic 2x', det);
+      let maxConf = 0;
+      for (let i = 0; i < W * H; i++) if (g[i] === 0) maxConf = Math.max(maxConf, Math.abs(r1.belief[i] - 0.5));
+      console.error(id + ' unknown=' + unk + ' sweeps=' + r1.sweeps + ' converged=' + r1.converged + ' maxConf=' + maxConf.toFixed(3));
+    }
+  }
+  console.error(failures === 0 ? 'UNITTEST ALL PASS' : 'UNITTEST FAILURES=' + failures);
+  return failures;
+}
+
+if (process.env.NONO_UNITTEST) {
+  st.limit = 1e9; st.bpLimit = 1e12;
+  process.exit(nonoUnitTest() === 0 ? 0 : 1);
 }
 
 for (const id of readdirSync(I).sort()) {
